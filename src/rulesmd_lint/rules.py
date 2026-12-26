@@ -1,4 +1,4 @@
-"""Built-in diagnostic rule registry (RMD001-RMD007)."""
+"""Built-in diagnostic rule registry (RMD001-RMD009)."""
 
 from __future__ import annotations
 
@@ -110,6 +110,38 @@ RULES: tuple[RuleSpec, ...] = (
             "commands that preserve TLS and git-hook checks."
         ),
         help_uri=f"{_DOCS_BASE}#rmd007",
+    ),
+    RuleSpec(
+        rule_id="RMD008",
+        title="Global-vs-local rule conflict or heading shadowing",
+        default_severity=Severity.WARNING,
+        category="conflict",
+        summary=(
+            "An opt-in global rule file (e.g. ~/.claude/CLAUDE.md) contradicts a repository-local "
+            "directive or shadows an identical section heading without explicit override or "
+            "precedence semantics (promoted to ERROR under --strict)."
+        ),
+        remediation=(
+            "Align global and repository-local directives or explicitly declare override and "
+            "precedence semantics in the conflicting section."
+        ),
+        help_uri=f"{_DOCS_BASE}#rmd008",
+    ),
+    RuleSpec(
+        rule_id="RMD009",
+        title="Subagent polling or unbounded re-read loop pattern",
+        default_severity=Severity.WARNING,
+        category="efficiency",
+        summary=(
+            "Rule file instructs agents or subagents to poll status in a loop, re-read the entire "
+            "codebase on every turn, or spawn subagents recursively without an explicit cap "
+            "(promoted to ERROR under --strict)."
+        ),
+        remediation=(
+            "Use event-driven or background completion notifications instead of polling loops, "
+            "perform targeted file reads, and enforce explicit iteration/subagent caps."
+        ),
+        help_uri=f"{_DOCS_BASE}#rmd009",
     ),
 )
 

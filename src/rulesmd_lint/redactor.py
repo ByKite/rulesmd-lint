@@ -54,8 +54,20 @@ BENIGN_KEY_NAMES: frozenset[str] = frozenset(
 _SENSITIVE_KEY_PATTERN = "|".join(SENSITIVE_KEY_WORDS)
 _SENSITIVE_KEY_RE = re.compile(rf"(?i)(?:{_SENSITIVE_KEY_PATTERN})")
 
-# Local user home paths (Windows backslash, Windows forward slash, macOS /Users, Linux /home)
-_WIN_USER_PATH_RE = re.compile(r"(?i)[A-Za-z]:\\Users\\[^\\/\s\"'`<>|]+")
+# Local user home paths (WSL/UNC, /mnt/<drive>/Users, Windows backslash/escaped/forward, POSIX)
+_WSL_HOME_RE = re.compile(
+    r"(?i)(?:\\{2,4}|(?<![A-Za-z0-9_:])/{2})wsl(?:\$|\.localhost)"
+    r"(?:\\{1,2}|/)[^\\/\s\"'`<>|]+"
+    r"(?:\\{1,2}|/)(?:home|Users|mnt(?:\\{1,2}|/)[a-z](?:\\{1,2}|/)Users)"
+    r"(?:\\{1,2}|/)[^\\/\s\"'`<>|]+"
+)
+_UNC_USER_HOME_RE = re.compile(
+    r"(?i)(?:\\{2,4}|(?<![A-Za-z0-9_:])/{2})[^\\/\s\"'`<>|]+"
+    r"(?:\\{1,2}|/)(?:[a-z]\$(?:\\{1,2}|/))?(?:Users|home)"
+    r"(?:\\{1,2}|/)[^\\/\s\"'`<>|]+"
+)
+_MNT_USER_HOME_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])/mnt/[a-z]/Users/[^/\s\"'`<>|]+")
+_WIN_USER_PATH_RE = re.compile(r"(?i)[A-Za-z]:\\{1,2}Users\\{1,2}[^\\/\s\"'`<>|]+")
 _WIN_USER_FWD_RE = re.compile(r"(?i)[A-Za-z]:/Users/[^\\/\s\"'`<>|]+")
 _POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'`<>|]+")
 
@@ -92,12 +104,38 @@ def is_sensitive_key(key: str) -> bool:
 
 
 def redact_path(path_text: str) -> str:
-    """Replace absolute Windows/POSIX user home prefixes with [REDACTED]."""
+    """Replace absolute Windows/WSL/UNC/POSIX user home prefixes with [REDACTED]."""
     if not path_text:
         return path_text
-    out = _WIN_USER_PATH_RE.sub(REDACTED, path_text)
+    out = _WSL_HOME_RE.sub(REDACTED, path_text)
+    out = _UNC_USER_HOME_RE.sub(REDACTED, out)
+    out = _MNT_USER_HOME_RE.sub(REDACTED, out)
+    out = _WIN_USER_PATH_RE.sub(REDACTED, out)
     out = _WIN_USER_FWD_RE.sub(REDACTED, out)
     out = _POSIX_HOME_RE.sub(REDACTED, out)
+    return out
+
+
+def _replace_posix_home_for_tilde(match: re.Match[str]) -> str:
+    return "~" if match.start() == 0 else f"/{REDACTED}"
+
+
+def redact_home_prefix(path_text: str) -> str:
+    """Redact user home path prefixes to '~' and normalize separators to POSIX '/'."""
+    if not path_text:
+        return path_text
+    out = _WSL_HOME_RE.sub("~", path_text)
+    out = _UNC_USER_HOME_RE.sub("~", out)
+    out = _MNT_USER_HOME_RE.sub("~", out)
+    out = _WIN_USER_PATH_RE.sub("~", out)
+    out = _WIN_USER_FWD_RE.sub("~", out)
+    out = out.replace("\\\\", "/").replace("\\", "/")
+    out = _POSIX_HOME_RE.sub(_replace_posix_home_for_tilde, out)
+    # Collapse duplicate slashes created by escaped separators (preserving '://' and leading '//')
+    if out.startswith("//"):
+        out = "//" + re.sub(r"(?<!:)/{2,}", "/", out[2:])
+    else:
+        out = re.sub(r"(?<!:)/{2,}", "/", out)
     return out
 
 

@@ -1,4 +1,4 @@
-"""Deterministic static analyzer for coding-agent rule files (RMD001-RMD007)."""
+"""Deterministic static analyzer for coding-agent rule files (RMD001-RMD009)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from rulesmd_lint import __version__
-from rulesmd_lint.discovery import discover_rule_files, format_root_label
+from rulesmd_lint.discovery import (
+    discover_global_rule_files,
+    discover_rule_files,
+    format_root_label,
+)
 from rulesmd_lint.models import (
     ExitCode,
     FileSummary,
@@ -50,7 +54,21 @@ _IGNORED_ARTIFACT_PREFIXES = (
 )
 
 # RMD003: Local user home paths & hardcoded secret patterns
-_LOCAL_WIN_BS_RE = re.compile(r"(?i)[A-Za-z]:\\Users\\(?!<[^>]+>|\.\.\.)[^\\/\s\"'`<>|]+")
+_LOCAL_WSL_HOME_RE = re.compile(
+    r"(?i)(?:\\{2,4}|(?<![A-Za-z0-9_:])/{2})wsl(?:\$|\.localhost)"
+    r"(?:\\{1,2}|/)[^\\/\s\"'`<>|]+"
+    r"(?:\\{1,2}|/)(?:home|Users|mnt(?:\\{1,2}|/)[a-z](?:\\{1,2}|/)Users)"
+    r"(?:\\{1,2}|/)(?!<[^>]+>|\.\.\.)[^\\/\s\"'`<>|]+"
+)
+_LOCAL_UNC_HOME_RE = re.compile(
+    r"(?i)(?:\\{2,4}|(?<![A-Za-z0-9_:])/{2})[^\\/\s\"'`<>|]+"
+    r"(?:\\{1,2}|/)(?:[a-z]\$(?:\\{1,2}|/))?(?:Users|home)"
+    r"(?:\\{1,2}|/)(?!<[^>]+>|\.\.\.)[^\\/\s\"'`<>|]+"
+)
+_LOCAL_MNT_HOME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])/mnt/[a-z]/Users/(?!<[^>]+>|\.\.\.)[^/\s\"'`<>|]+"
+)
+_LOCAL_WIN_BS_RE = re.compile(r"(?i)[A-Za-z]:\\{1,2}Users\\{1,2}(?!<[^>]+>|\.\.\.)[^\\/\s\"'`<>|]+")
 _LOCAL_WIN_FS_RE = re.compile(r"(?i)[A-Za-z]:/Users/(?!<[^>]+>|\.\.\.)[^\\/\s\"'`<>|]+")
 _LOCAL_POSIX_HOME_RE = re.compile(
     r"(?<![A-Za-z0-9_])/(?:Users|home)/(?!<[^>]+>|\.\.\.)[^/\s\"'`<>|]+"
@@ -84,16 +102,28 @@ _SAFE_SECRET_PREFIXES = (
     "***",
 )
 
-# RMD004: Directive conflict cues & domain matchers
+# RMD004 / RMD008: Directive conflict cues & domain matchers
 _DIRECTIVE_CUE_RE = re.compile(
     r"(?i)(?:^\s*(?:[-*+]|\d+[.)])\s*(?:always|must|use|prefer|run|install|manage|"
-    r"indent|format|standardize|default|only|exclusively|require|omit|never|no\b)"
+    r"indent|format|standardize|default|only|exclusively|require|omit|never|no\b|"
+    r"route|proceed|execute|act|work|operate|ask|confirm|wait|auto[- ]?approve|"
+    r"auto[- ]?execute|do\s+not|don't|don\u2019t)"
     r"|\b(?:always\s+use|must\s+use|only\s+use|exclusively\s+use|standardize\s+on|"
     r"default\s+to|prefer\s+(?:using\s+)?|use\s+|run\s+tests?\s+(?:with|via|using)|"
     r"install\s+(?:dependencies|packages)\s+(?:with|via|using)|"
     r"package\s+manager\s*:|test\s+runner\s*:|indentation\s*:|indent\s+with|"
     r"format\s+with|quotes?\s*:|semicolons?\s*:|omit\s+semicolons|no\s+semicolons|"
-    r"require\s+semicolons|never\s+use\s+semicolons))"
+    r"require\s+semicolons|never\s+use\s+semicolons|"
+    r"model\s+routing\s*:|route\s+(?:all\s+)?(?:inference|tasks?|requests?|queries?|coding)|"
+    r"autonomy\s*:|execution\s+mode\s*:|approval\s*:|"
+    r"(?:proceed|execute|act|run|work|operate)\s+(?:[^\n.;]{0,30}\s+)?autonomously|"
+    r"auto[- ]?(?:approve|execute)|"
+    r"(?:always|must)\s+(?:ask|confirm)\b|ask\s+(?:the\s+user\s+)?(?:for\s+)?(?:confirmation|approval|permission)|"
+    r"ask\s+before\s+(?:acting|editing|modifying|writing|running|executing|making\s+changes)|"
+    r"confirm\s+before\s+(?:acting|editing|modifying|writing|running|executing|making\s+changes)|"
+    r"require\s+(?:explicit\s+)?(?:user\s+)?(?:approval|confirmation|permission)|"
+    r"wait\s+for\s+(?:explicit\s+)?(?:user\s+)?(?:approval|confirmation|permission)|"
+    r"(?:never|do\s+not|don't|don\u2019t)\s+(?:ask|prompt|wait)\s+(?:for\s+)?(?:confirmation|approval|permission|before)))"
 )
 _NEGATION_SPLIT_RE = re.compile(
     r"(?i)\b(?:instead\s+of|rather\s+than|do\s+not|don't|don\u2019t|never|avoid|"
@@ -117,6 +147,52 @@ _SEMI_REQUIRE_RE = re.compile(
 )
 _SEMI_OMIT_RE = re.compile(
     r"(?i)\b(?:no|omit|never\s+use|without|drop)\s+semicolons?\b|\bsemicolons?\s*:\s*(?:never|false|no|none)\b"
+)
+_MODEL_LOCAL_RE = re.compile(
+    r"(?i)(?:\b(?:local(?:-only)?\s+(?:models?|llms?|inference|endpoints?)|"
+    r"on-device\s+(?:models?|llms?)|self-hosted\s+(?:models?|llms?)|"
+    r"ollama|llama\.cpp|lm\s*studio|vllm)\b|\bmodel\s+routing\s*:\s*local\b)"
+)
+_MODEL_CLOUD_RE = re.compile(
+    r"(?i)(?:\b(?:(?:cloud|hosted|remote|frontier)(?:-only)?\s+(?:models?|llms?|apis?|inference|endpoints?)|"
+    r"claude\s+(?:opus|sonnet|haiku)|gpt-[45][a-z0-9.-]*|o[134]-mini|"
+    r"gemini\s+(?:pro|flash|ultra))\b|\bmodel\s+routing\s*:\s*cloud\b)"
+)
+_AUTONOMY_NO_ASK_RE = re.compile(
+    r"(?i)\b(?:never|do\s+not|don't|don\u2019t)\s+(?:ask|prompt|wait)\s+"
+    r"(?:for\s+)?(?:confirmation|approval|permission|"
+    r"before\s+(?:acting|editing|modifying|running|executing|making\s+changes))\b"
+)
+_AUTONOMY_AUTO_RE = re.compile(
+    r"(?i)(?:\b(?:proceed|execute|act|run|work|operate)\s+(?:[^\n.;]{0,30}\s+)?autonomously\b|"
+    r"\bautonomous\s+(?:execution|mode)\b|"
+    r"\b(?:autonomy|execution\s+mode)\s*:\s*(?:full|autonomous|auto)\b|"
+    r"\bauto[- ]?(?:approve|execute)\b|"
+    r"\bwithout\s+(?:asking|confirmation|approval|prompting)\b)"
+)
+_AUTONOMY_ASK_RE = re.compile(
+    r"(?i)(?:\b(?:ask|confirm|check\s+with\s+(?:the\s+)?user|"
+    r"get\s+(?:user\s+)?(?:approval|confirmation|permission)|"
+    r"request\s+(?:user\s+)?(?:approval|confirmation|permission)|"
+    r"require\s+(?:explicit\s+)?(?:user\s+)?(?:approval|confirmation|permission)|"
+    r"wait\s+for\s+(?:explicit\s+)?(?:user\s+)?(?:approval|confirmation|permission))\s+"
+    r"(?:before\s+(?:acting|editing|modifying|writing|running|executing|committing|pushing|making\s+changes)|first)\b|"
+    r"\b(?:always|must)\s+(?:ask\s+(?:the\s+user\s+)?(?:for\s+)?(?:confirmation|approval|permission)|"
+    r"ask\s+before\s+(?:acting|editing|modifying|running|executing|making\s+changes)|"
+    r"confirm\s+before\s+(?:acting|editing|modifying|running|executing|making\s+changes))\b|"
+    r"\b(?:autonomy|execution\s+mode)\s*:\s*(?:ask|supervised|confirm|human-in-the-loop)\b|"
+    r"\bapproval\s*:\s*required\b)"
+)
+
+# RMD008: Override / precedence declaration patterns
+_OVERRIDE_PRECEDENCE_RE = re.compile(
+    r"(?i)\b(?:override[sd]?|overriding|supersede[sd]?|superseding|"
+    r"takes?\s+precedence(?:\s+over)?|precedence\s+over|priority\s+over|"
+    r"extends?\s+(?:the\s+)?global|supplements?\s+(?:the\s+)?global|"
+    r"defers?\s+to\s+(?:repo(?:sitory)?|project|local))\b"
+)
+_FILE_PRECEDENCE_SCOPE_RE = re.compile(
+    r"(?i)\b(?:global|local|repo(?:sitory)?|project|user-level|precedence|supersede[sd]?)\b"
 )
 
 # RMD005: Headings & near-duplicate instruction blocks
@@ -180,6 +256,72 @@ _UNSAFE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
 )
 
+# RMD009: Subagent polling, full-context re-read amplification, and unbounded spawning
+_LOOP_PROHIBITION_RE = re.compile(
+    r"(?i)\b(?:never|do\s+not|don't|don\u2019t|avoid|forbid|forbidden|prohibit|prohibited|"
+    r"disallowed|must\s+not|should\s+not|banned|instead\s+of|rather\s+than|stop|"
+    r"no\s+polling|anti[- ]?pattern|bad\s+example)\b"
+)
+_LOOP_SUFFIX_PROHIBITION_RE = re.compile(
+    r"(?i)^[^.;\n]{0,40}\b(?:is|are)\s+(?:forbidden|prohibited|disallowed|banned|discouraged|"
+    r"not\s+allowed|an?\s+anti[- ]?pattern)\b"
+)
+_POLLING_LOOP_RE = re.compile(
+    r"(?i)(?:"
+    r"\bpoll(?:ing)?\s+(?:every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)?|"
+    r"in\s+a\s+loop|continuously|repeatedly|until\b)"
+    r"|\bkeep\s+polling\b"
+    r"|\brepeatedly\s+(?:poll|check\s+(?:the\s+)?(?:status|progress|state|output|logs?))\b"
+    r"|\b(?:poll|check)\s+(?:the\s+)?(?:(?:sub-?agent|agent|task|job|build|worker|process)\s+)?"
+    r"(?:status|progress|state|output)\s+"
+    r"(?:every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)|in\s+a\s+loop)\b"
+    r"|\bcheck\s+every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)\s+(?:if|whether|until)\b"
+    r"|\bpolling\s+loop\b"
+    r"|\b(?:busy[- ]?wait|spin[- ]?wait|loop)\s+(?:and\s+sleep\s+)?until\s+"
+    r"[^\n.;]{1,60}\b(?:finish(?:es|ed)?|complete[sd]?|done|ready|exit[sd]?|return[sd]?|terminat(?:es?|ed))\b"
+    r"|\bwhile\b[^\n]*(?:\bsleep\b|\bStart-Sleep\b|\btime\.sleep\b)[^\n]*"
+    r"(?:\bcheck\b|\bstatus\b|\bpoll\b|\bcurl\b|\bget\b|\bps\b|\bwait\b|\btest\b|\bgh\b|\bcat\b|\btail\b|\bdone\b|\})"
+    r"|\bwhile\s+\(?(?:true|:|\$true)\)?\s*[;{]?\s*(?:do\b)?[^\n]*(?:\bsleep\b|\bStart-Sleep\b)"
+    r"|\bsleep\s+\d+\s*(?:s|sec|seconds?)?\s+in\s+a\s+loop\b"
+    r")"
+)
+_REREAD_AMPLIFICATION_RE = re.compile(
+    r"(?i)\b(?:re-?read|read|reload|re-?load|load|ingest|scan)\s+"
+    r"(?:all(?:\s+the)?|every|the\s+(?:entire|full|whole))\s+"
+    r"(?:(?:project|repo(?:sitory)?|source)\s+)?"
+    r"(?:files?(?:\s+in\s+(?:the\s+)?(?:repo(?:sitory)?|project|codebase|workspace))?|"
+    r"repo(?:sitory)?(?:\s+files?)?|codebase|project(?:\s+files?)?|workspace(?:\s+files?)?|"
+    r"context|conversation(?:\s+history)?)\s+"
+    r"(?:(?:on|before|at|after|during|for)\s+)?"
+    r"(?:every|each)\s+"
+    r"(?:turn|step|prompt|message|iteration|call|tool\s+call|time|response|cycle|action)\b"
+)
+_UNBOUNDED_SUBAGENT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:spawn(?:ing)?|launch(?:ing)?|create|invoke)\s+(?:new\s+)?(?:sub-?agents?|agents?|workers?)\s+"
+    r"(?:in\s+a\s+loop|recursively|continuously|indefinitely|repeatedly|"
+    r"without\s+(?:a\s+)?(?:cap|limit)|on\s+(?:every|each)\s+(?:turn|step|prompt))\b"
+    r"|\brecursively\s+(?:spawn|launch|invoke|create)\s+(?:sub-?agents?|agents?|workers?)\b"
+    r"|\bkeep\s+(?:spawning|launching|invoking|creating)\s+(?:sub-?agents?|agents?|workers?)\s+"
+    r"(?:until\b|in\s+a\s+loop\b)"
+    r"|\b(?:unlimited|unbounded|infinite)\s+(?:parallel\s+)?(?:sub-?agents?|agent\s+spawns?|sub-?agent\s+spawns?|workers?)\b"
+    r")"
+)
+_EXPLICIT_UNBOUNDED_RE = re.compile(
+    r"(?i)\b(?:unlimited|unbounded|infinite|without\s+(?:a\s+)?(?:cap|limit))\b"
+)
+_EXPLICIT_CAP_RE = re.compile(
+    r"(?i)\b(?:max(?:imum)?\s*(?:of\s+)?\d+|at\s+most\s+\d+|up\s+to\s+\d+|"
+    r"cap(?:ped)?\s+at\s+\d+|limit(?:ed)?\s+to\s+\d+|"
+    r"max[-_ ]?(?:depth|sub-?agents?|agents?|workers?|iterations?)\s*[:=]\s*\d+|"
+    r"depth\s*(?:<=?|:|=|of)\s*\d+)\b"
+)
+_FENCE_LOOP_START_RE = re.compile(r"(?i)^\s*(?:while\b|until\b|for\s*\(\s*;\s*;\s*\))")
+_FENCE_SLEEP_RE = re.compile(
+    r"(?i)(?:\bsleep\s+\d+|\btime\.sleep\s*\(|\bStart-Sleep\b|\basyncio\.sleep\s*\()"
+)
+_FENCE_COMMENT_RE = re.compile(r"^\s*(?:#|//|--|/\*)")
+
 _SEVERITY_ORDER: dict[Severity, int] = {
     Severity.ERROR: 0,
     Severity.WARNING: 1,
@@ -242,6 +384,17 @@ def _make_finding(
     )
 
 
+def _has_local_user_home_path(text: str) -> bool:
+    return bool(
+        _LOCAL_WSL_HOME_RE.search(text)
+        or _LOCAL_UNC_HOME_RE.search(text)
+        or _LOCAL_MNT_HOME_RE.search(text)
+        or _LOCAL_WIN_BS_RE.search(text)
+        or _LOCAL_WIN_FS_RE.search(text)
+        or _LOCAL_POSIX_HOME_RE.search(text)
+    )
+
+
 def _should_skip_link_target(raw_target: str) -> bool:
     target = raw_target.strip()
     if not target:
@@ -251,9 +404,7 @@ def _should_skip_link_target(raw_target: str) -> bool:
         return True
     if any(ch in target for ch in ("<", ">", "{", "}", "$", "%", "*", "?")):
         return True
-    if _LOCAL_WIN_BS_RE.search(target) or _LOCAL_WIN_FS_RE.search(target):
-        return True
-    return bool(_LOCAL_POSIX_HOME_RE.search(target))
+    return _has_local_user_home_path(target)
 
 
 def _validate_local_target(
@@ -440,11 +591,7 @@ def _check_rmd003(file_info: LoadedRuleFile) -> list[Finding]:
     findings: list[Finding] = []
     for line_no, line in enumerate(file_info.lines, start=1):
         # 1. Local machine user home paths
-        if (
-            _LOCAL_WIN_BS_RE.search(line)
-            or _LOCAL_WIN_FS_RE.search(line)
-            or _LOCAL_POSIX_HOME_RE.search(line)
-        ):
+        if _has_local_user_home_path(line):
             findings.append(
                 _make_finding(
                     "RMD003",
@@ -554,6 +701,12 @@ def _extract_directives(
         elif _SEMI_REQUIRE_RE.search(line):
             directives.append(("semicolons", "require", file_info.display_path, line_no))
 
+        # Check "do not ask for confirmation" before negation stripping (affirmative autonomy).
+        autonomy_handled = False
+        if _AUTONOMY_NO_ASK_RE.search(line):
+            directives.append(("execution_autonomy", "autonomous", file_info.display_path, line_no))
+            autonomy_handled = True
+
         # Split into clauses and discard prohibited/negated trailing segments
         for clause in re.split(r"[;.]", line):
             positive = _NEGATION_SPLIT_RE.split(clause, maxsplit=1)[0].strip()
@@ -584,6 +737,24 @@ def _extract_directives(
                 directives.append(("quote_style", "single quotes", file_info.display_path, line_no))
             if _DOUBLE_QUOTES_RE.search(positive):
                 directives.append(("quote_style", "double quotes", file_info.display_path, line_no))
+            if _MODEL_LOCAL_RE.search(positive):
+                directives.append(("model_routing", "local", file_info.display_path, line_no))
+            if _MODEL_CLOUD_RE.search(positive):
+                directives.append(("model_routing", "cloud", file_info.display_path, line_no))
+            if not autonomy_handled:
+                if _AUTONOMY_AUTO_RE.search(positive):
+                    directives.append(
+                        ("execution_autonomy", "autonomous", file_info.display_path, line_no)
+                    )
+                elif _AUTONOMY_ASK_RE.search(positive):
+                    directives.append(
+                        (
+                            "execution_autonomy",
+                            "ask-before-acting",
+                            file_info.display_path,
+                            line_no,
+                        )
+                    )
 
     return directives
 
@@ -835,15 +1006,369 @@ def _check_rmd007(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Findi
     return findings
 
 
+def _states_override_semantics(text: str, *, require_scope_word: bool = False) -> bool:
+    for raw_line in text.splitlines():
+        if require_scope_word and not _FILE_PRECEDENCE_SCOPE_RE.search(raw_line):
+            continue
+        for match in _OVERRIDE_PRECEDENCE_RE.finditer(raw_line):
+            prefix = raw_line[: match.start()]
+            if not _PROHIBITION_CUE_RE.search(prefix):
+                return True
+    return False
+
+
+def _extract_sections(
+    file_info: LoadedRuleFile,
+    in_fence: list[bool],
+) -> list[tuple[int, str, str, int, str, str]]:
+    """Extract level>=2 sections as (level, title, norm_title, line, raw_body, norm_body)."""
+    headings: list[tuple[int, str, str, int]] = []
+    for line_no, line in enumerate(file_info.lines, start=1):
+        if in_fence[line_no - 1]:
+            continue
+        h_match = _HEADING_RE.match(line)
+        if not h_match:
+            continue
+        level = len(h_match.group(1))
+        raw_title = h_match.group(2).strip()
+        norm_title = _normalize_heading(raw_title)
+        if norm_title:
+            headings.append((level, raw_title, norm_title, line_no))
+
+    sections: list[tuple[int, str, str, int, str, str]] = []
+    total_lines = len(file_info.lines)
+    for idx, (level, raw_title, norm_title, start_line) in enumerate(headings):
+        if level < 2:
+            continue
+        end_line = total_lines
+        for next_level, _, _, next_line in headings[idx + 1 :]:
+            if next_level <= level:
+                end_line = next_line - 1
+                break
+        body_lines = file_info.lines[start_line:end_line]
+        raw_body = "\n".join(body_lines)
+        norm_body = " ".join(raw_body.lower().split())
+        sections.append((level, raw_title, norm_title, start_line, raw_body, norm_body))
+
+    return sections
+
+
+def _check_rmd008(
+    global_files: Sequence[LoadedRuleFile],
+    local_files: Sequence[LoadedRuleFile],
+    fences_by_path: dict[str, list[bool]],
+    options: LintOptions,
+) -> list[Finding]:
+    """Detect global-vs-local directive conflicts and silent section heading shadowing."""
+    if not global_files or not local_files:
+        return []
+
+    severity = Severity.ERROR if options.strict else Severity.WARNING
+    findings: list[Finding] = []
+
+    # 1. Contradictory mandatory directives between global and repo-local rule files
+    global_by_domain: dict[str, dict[tuple[str, str], int]] = defaultdict(dict)
+    for g_file in global_files:
+        for domain, choice, g_path, g_line in _extract_directives(
+            g_file, fences_by_path[g_file.display_path]
+        ):
+            key = (g_path, choice)
+            if key not in global_by_domain[domain]:
+                global_by_domain[domain][key] = g_line
+
+    local_by_domain: dict[str, dict[tuple[str, str], int]] = defaultdict(dict)
+    for l_file in local_files:
+        for domain, choice, l_path, l_line in _extract_directives(
+            l_file, fences_by_path[l_file.display_path]
+        ):
+            key = (l_path, choice)
+            if key not in local_by_domain[domain]:
+                local_by_domain[domain][key] = l_line
+
+    for domain in sorted(set(global_by_domain) & set(local_by_domain)):
+        for (g_path, g_choice), g_line in sorted(global_by_domain[domain].items()):
+            for (l_path, l_choice), l_line in sorted(local_by_domain[domain].items()):
+                if g_choice == l_choice:
+                    continue
+                findings.append(
+                    _make_finding(
+                        "RMD008",
+                        l_path,
+                        l_line,
+                        f"Global-vs-local conflict ({domain}): {g_path}:{g_line} '{g_choice}' "
+                        f"vs {l_path}:{l_line} '{l_choice}'.",
+                        severity=severity,
+                        evidence=f"{domain}: {g_choice} vs {l_choice} ({g_path})",
+                    )
+                )
+
+    # 2. Duplicate identical level>=2 headings with differing bodies and no override semantics
+    # File-level precedence only considers text in the preamble (before first level>=2 heading)
+    # or inside a dedicated Precedence/Override section, so section-local overrides stay scoped.
+    file_override_by_path: dict[str, bool] = {}
+    for file_info in (*global_files, *local_files):
+        in_fence = fences_by_path[file_info.display_path]
+        preamble_lines: list[str] = []
+        for idx, line in enumerate(file_info.lines):
+            if in_fence[idx]:
+                continue
+            h_match = _HEADING_RE.match(line)
+            if h_match and len(h_match.group(1)) >= 2:
+                break
+            preamble_lines.append(line)
+        has_file_override = _states_override_semantics(
+            "\n".join(preamble_lines), require_scope_word=True
+        )
+        if not has_file_override:
+            for _, _, norm_title, _, raw_body, _ in _extract_sections(file_info, in_fence):
+                if any(
+                    kw in norm_title
+                    for kw in ("precedence", "override", "priority", "hierarchy", "scope")
+                ) and _states_override_semantics(raw_body, require_scope_word=True):
+                    has_file_override = True
+                    break
+        file_override_by_path[file_info.display_path] = has_file_override
+
+    global_sections_by_norm: dict[str, list[tuple[str, str, int, str, str]]] = defaultdict(list)
+    for g_file in global_files:
+        seen_in_file: set[str] = set()
+        for _, raw_title, norm_title, line_no, raw_body, norm_body in _extract_sections(
+            g_file, fences_by_path[g_file.display_path]
+        ):
+            if norm_title in seen_in_file or not norm_body:
+                continue
+            seen_in_file.add(norm_title)
+            global_sections_by_norm[norm_title].append(
+                (g_file.display_path, raw_title, line_no, raw_body, norm_body)
+            )
+
+    for l_file in local_files:
+        seen_local_norm: set[str] = set()
+        for _, l_title, norm_title, l_line, l_raw_body, l_norm_body in _extract_sections(
+            l_file, fences_by_path[l_file.display_path]
+        ):
+            if norm_title in seen_local_norm or not l_norm_body:
+                continue
+            seen_local_norm.add(norm_title)
+            if norm_title not in global_sections_by_norm:
+                continue
+
+            for g_path, _, g_line, g_raw_body, g_norm_body in global_sections_by_norm[norm_title]:
+                if g_norm_body == l_norm_body:
+                    continue
+                if (
+                    file_override_by_path[l_file.display_path]
+                    or file_override_by_path[g_path]
+                    or _states_override_semantics(l_raw_body)
+                    or _states_override_semantics(g_raw_body)
+                ):
+                    continue
+                findings.append(
+                    _make_finding(
+                        "RMD008",
+                        l_file.display_path,
+                        l_line,
+                        f"Global-vs-local heading shadow '{l_title}': also defined with "
+                        f"different rules in {g_path}:{g_line} without explicit "
+                        "override/precedence semantics.",
+                        severity=severity,
+                        evidence=f"heading-shadow:{norm_title} ({g_path})",
+                    )
+                )
+
+    return findings
+
+
+def _is_prohibited_loop_match(line: str, match: re.Match[str]) -> bool:
+    if _LOOP_PROHIBITION_RE.search(line[: match.start()]):
+        return True
+    return bool(_LOOP_SUFFIX_PROHIBITION_RE.search(line[match.end() :]))
+
+
+def _extract_fenced_blocks(lines: tuple[str, ...]) -> list[tuple[int, list[int]]]:
+    """Return `(open_idx, body_indices)` for each individual fenced code block."""
+    blocks: list[tuple[int, list[int]]] = []
+    open_char = ""
+    open_len = 0
+    open_idx: int | None = None
+    body: list[int] = []
+
+    for idx, line in enumerate(lines):
+        if open_idx is None:
+            match = _FENCE_OPEN_RE.match(line)
+            if match:
+                marker, info = match.group(1), match.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    open_char = marker[0]
+                    open_len = len(marker)
+                    open_idx = idx
+                    body = []
+        else:
+            stripped = line.strip()
+            if (
+                len(stripped) >= open_len
+                and set(stripped) == {open_char}
+                and len(line) - len(line.lstrip(" ")) <= 3
+            ):
+                blocks.append((open_idx, body))
+                open_char = ""
+                open_len = 0
+                open_idx = None
+                body = []
+            else:
+                body.append(idx)
+
+    if open_idx is not None:
+        blocks.append((open_idx, body))
+
+    return blocks
+
+
+def _check_rmd009(
+    file_info: LoadedRuleFile,
+    in_fence: list[bool],
+    options: LintOptions,
+) -> list[Finding]:
+    """Detect subagent polling loops, full-context re-read amplification, and unbounded spawning."""
+    severity = Severity.ERROR if options.strict else Severity.WARNING
+    findings: list[Finding] = []
+    lines = file_info.lines
+
+    # 1. Check prose lines outside fenced code blocks
+    for line_no, line in enumerate(lines, start=1):
+        if in_fence[line_no - 1]:
+            continue
+
+        poll_m = _POLLING_LOOP_RE.search(line)
+        if poll_m and not _is_prohibited_loop_match(line, poll_m):
+            findings.append(
+                _make_finding(
+                    "RMD009",
+                    file_info.display_path,
+                    line_no,
+                    "Subagent/agent polling loop pattern detected; use event-driven completion "
+                    "notifications instead of polling in a loop.",
+                    severity=severity,
+                    evidence="agent-polling-loop",
+                )
+            )
+
+        reread_m = _REREAD_AMPLIFICATION_RE.search(line)
+        if reread_m and not _is_prohibited_loop_match(line, reread_m):
+            findings.append(
+                _make_finding(
+                    "RMD009",
+                    file_info.display_path,
+                    line_no,
+                    "Full-context re-read amplification pattern detected; instruct agents to "
+                    "perform targeted file reads instead of re-reading the entire repo every turn.",
+                    severity=severity,
+                    evidence="context-reread-amplification",
+                )
+            )
+
+        spawn_m = _UNBOUNDED_SUBAGENT_RE.search(line)
+        if spawn_m and not _is_prohibited_loop_match(line, spawn_m):
+            has_cap = bool(_EXPLICIT_CAP_RE.search(line)) and not bool(
+                _EXPLICIT_UNBOUNDED_RE.search(line)
+            )
+            if not has_cap:
+                findings.append(
+                    _make_finding(
+                        "RMD009",
+                        file_info.display_path,
+                        line_no,
+                        "Unbounded or recursive subagent spawning pattern detected; enforce an "
+                        "explicit maximum subagent count or recursion depth cap.",
+                        severity=severity,
+                        evidence="unbounded-subagent-spawn",
+                    )
+                )
+
+    # 2. Check each fenced code block for shell/script polling loops (respecting bad-example cues)
+    for fence_start, body_indices in _extract_fenced_blocks(lines):
+        # Check preceding non-empty prose line (within 2 lines) for prohibition/bad-example cues
+        fence_prohibited = False
+        lookback = fence_start - 1
+        checked = 0
+        while lookback >= 0 and checked < 2:
+            prev = lines[lookback].strip()
+            if prev:
+                if _LOOP_PROHIBITION_RE.search(prev):
+                    fence_prohibited = True
+                break
+            lookback -= 1
+            checked += 1
+
+        if not fence_prohibited and body_indices:
+            first_body = lines[body_indices[0]]
+            if _FENCE_COMMENT_RE.match(first_body) and _LOOP_PROHIBITION_RE.search(first_body):
+                fence_prohibited = True
+
+        if fence_prohibited or not body_indices:
+            continue
+
+        fence_reported = False
+        loop_line_no: int | None = None
+        has_sleep = False
+        for b_idx in body_indices:
+            b_line = lines[b_idx]
+            if _FENCE_COMMENT_RE.match(b_line) and _LOOP_PROHIBITION_RE.search(b_line):
+                continue
+            poll_m = _POLLING_LOOP_RE.search(b_line)
+            if poll_m and not _is_prohibited_loop_match(b_line, poll_m):
+                findings.append(
+                    _make_finding(
+                        "RMD009",
+                        file_info.display_path,
+                        b_idx + 1,
+                        "Subagent/agent polling loop pattern detected; use event-driven completion "
+                        "notifications instead of polling in a loop.",
+                        severity=severity,
+                        evidence="agent-polling-loop",
+                    )
+                )
+                fence_reported = True
+                break
+            if loop_line_no is None and _FENCE_LOOP_START_RE.match(b_line):
+                loop_line_no = b_idx + 1
+            if _FENCE_SLEEP_RE.search(b_line):
+                has_sleep = True
+
+        if not fence_reported and loop_line_no is not None and has_sleep:
+            findings.append(
+                _make_finding(
+                    "RMD009",
+                    file_info.display_path,
+                    loop_line_no,
+                    "Subagent/agent polling loop pattern detected; use event-driven completion "
+                    "notifications instead of polling in a loop.",
+                    severity=severity,
+                    evidence="agent-polling-loop",
+                )
+            )
+
+    return findings
+
+
 def lint_repository(
     root: Path,
     *,
     explicit_files: Sequence[Path] | None = None,
     options: LintOptions | None = None,
+    home_dir: Path | None = None,
 ) -> LintReport:
-    """Run all enabled RMD001-RMD007 checks read-only against a target repository."""
+    """Run all enabled RMD001-RMD009 checks read-only against a target repository."""
     opts = options if options is not None else LintOptions()
-    root_resolved, loaded_files = discover_rule_files(root, explicit_files=explicit_files)
+    root_resolved, local_files = discover_rule_files(root, explicit_files=explicit_files)
+    global_files = discover_global_rule_files(
+        root=root,
+        global_files=opts.global_files,
+        discover_global=opts.discover_global,
+        home_dir=home_dir,
+        exclude_resolved={f.resolved_path for f in local_files},
+    )
+    loaded_files = [*local_files, *global_files]
 
     fences_by_path: dict[str, list[bool]] = {}
     unclosed_by_path: dict[str, int | None] = {}
@@ -855,14 +1380,17 @@ def lint_repository(
     raw_findings: list[Finding] = []
     for file_info in loaded_files:
         mask = fences_by_path[file_info.display_path]
-        raw_findings.extend(_check_rmd001(file_info, mask, root_resolved))
+        if not file_info.is_global:
+            raw_findings.extend(_check_rmd001(file_info, mask, root_resolved))
         raw_findings.extend(_check_rmd002(file_info, opts))
         raw_findings.extend(_check_rmd003(file_info))
         raw_findings.extend(_check_rmd006(file_info, unclosed_by_path[file_info.display_path]))
         raw_findings.extend(_check_rmd007(file_info, mask))
+        raw_findings.extend(_check_rmd009(file_info, mask, opts))
 
-    raw_findings.extend(_check_rmd004(loaded_files, fences_by_path))
-    raw_findings.extend(_check_rmd005(loaded_files, fences_by_path))
+    raw_findings.extend(_check_rmd004(local_files, fences_by_path))
+    raw_findings.extend(_check_rmd005(local_files, fences_by_path))
+    raw_findings.extend(_check_rmd008(global_files, local_files, fences_by_path, opts))
 
     active_findings = [f for f in raw_findings if f.rule_id not in opts.disabled_rules]
     active_findings.sort(
@@ -900,6 +1428,7 @@ def lint_repository(
                 error_count=errs,
                 warning_count=warns,
                 status=status,
+                is_global=file_info.is_global,
             )
         )
 

@@ -17,10 +17,11 @@ Modern repositories routinely accumulate multiple coding-agent instruction files
 
 - **Context bloat:** Oversized instruction files waste prompt tokens and degrade agent recall on the rules that matter.
 - **Stale links & broken framing:** Deleted local doc links (`docs/architecture.md`) or unclosed ```` ``` ```` code fences cause agents to hallucinate or misread instructions.
-- **Cross-file drift & conflicts:** `AGENTS.md` mandates `pnpm` while `CLAUDE.md` still mandates `npm`, or copied sections drift silently across files.
-- **Accidental leaks & unsafe commands:** Developers paste local paths (`C:\Users\<name>\...`), API tokens, or dangerous snippets (`curl ... | bash`, `--no-verify`, `verify=False`) into rule files committed to git.
+- **Cross-file drift & conflicts:** `AGENTS.md` mandates `pnpm` while `CLAUDE.md` still mandates `npm`, or hub-and-spoke global preferences (`~/.claude/CLAUDE.md`) silently contradict repo-local rules on tooling, model routing, or execution autonomy.
+- **Token-burning agent loops:** Rules instructing subagents to poll in a loop (`while ... sleep`), re-read the entire codebase on every turn, or recursively spawn uncapped subagents silently burn millions of tokens.
+- **Accidental leaks & unsafe commands:** Developers paste local paths (`C:\Users\<name>\...`, `\\wsl$\...`), API tokens, or dangerous snippets (`curl ... | bash`, `--no-verify`, `verify=False`) into rule files committed to git.
 
-`rulesmd-lint` audits repository coding-agent rule files **100% offline and strictly read-only**—zero network calls, zero runtime dependencies, never executes embedded shell snippets, never walks outside `--root`, and emits crisp terminal tables, schema-versioned JSON, or GitHub Code Scanning SARIF 2.1.0.
+`rulesmd-lint` audits repository coding-agent rule files **100% offline and strictly read-only**—zero network calls, zero runtime dependencies, never executes embedded shell snippets, never walks outside `--root` (global rule checks are strictly opt-in via `--global-file` / `--discover-global` with automatic `~/` home-path redaction), and emits crisp terminal tables, schema-versioned JSON, or GitHub Code Scanning SARIF 2.1.0.
 
 ---
 
@@ -46,8 +47,12 @@ rulesmd-lint check --root examples/clean_repo
 # Check a multi-file repository for broken links, leaks, conflicts, and unsafe directives
 rulesmd-lint check --root examples/broken_repo
 
-# Enforce strict token/line budgets (promotes RMD002 warnings to errors and fails on any warning)
+# Enforce strict budgets, global conflicts, and loop checks (promotes RMD002/RMD008/RMD009 to errors)
 rulesmd-lint check --root . --max-tokens 2000 --max-lines 250 --strict
+
+# Opt-in hub-and-spoke comparison against an explicit global rule file or standard ~/.claude etc.
+rulesmd-lint check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md
+rulesmd-lint check --root . --discover-global
 
 # Check specific files explicitly or disable individual rules
 rulesmd-lint check --file AGENTS.md CLAUDE.md --disable RMD005
@@ -56,7 +61,7 @@ rulesmd-lint check --file AGENTS.md CLAUDE.md --disable RMD005
 rulesmd-lint check --root examples/broken_repo --format json
 rulesmd-lint check --root examples/broken_repo --format sarif
 
-# List all built-in diagnostic rules (RMD001-RMD007)
+# List all built-in diagnostic rules (RMD001-RMD009)
 rulesmd-lint rules
 ```
 
@@ -92,7 +97,7 @@ rulesmd-lint check --root examples/clean_repo
 
 <!-- verify-cli: check --root examples/clean_repo -->
 ```text
-rulesmd-lint v0.1.1 | root=examples/clean_repo | files=1 | lines=14 | tokens=152 (budget: 2,500 tok / 300 lines)
+rulesmd-lint v0.2.0 | root=examples/clean_repo | files=1 | lines=14 | tokens=152 (budget: 2,500 tok / 300 lines)
 ------------------------------------------------------------------------------
 PATH       LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
 ------------------------------------------------------------------------------
@@ -110,7 +115,7 @@ rulesmd-lint check --root examples/broken_repo
 
 <!-- verify-cli: check --root examples/broken_repo -->
 ```text
-rulesmd-lint v0.1.1 | root=examples/broken_repo | files=2 | lines=26 | tokens=188 (budget: 2,500 tok / 300 lines)
+rulesmd-lint v0.2.0 | root=examples/broken_repo | files=2 | lines=26 | tokens=188 (budget: 2,500 tok / 300 lines)
 ------------------------------------------------------------------------------
 PATH       LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
 ------------------------------------------------------------------------------
@@ -132,7 +137,37 @@ WARNING   RMD006  AGENTS.md:15  Unclosed fenced code block at line 15 (corrupts 
 FAIL: 2 files checked (188 est. tokens, 26 lines) | 4 error(s), 3 warning(s).
 ```
 
-### 3. Built-In Diagnostic Rules (`rules`)
+### 3. Global-vs-Local Conflicts & Subagent Loop Patterns (`RMD008` / `RMD009`)
+
+```powershell
+rulesmd-lint check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md
+```
+
+<!-- verify-cli: check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md -->
+```text
+rulesmd-lint v0.2.0 | root=examples | files=2 | lines=28 | tokens=222 (budget: 2,500 tok / 300 lines)
+---------------------------------------------------------------------------------------
+PATH                                     LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
+---------------------------------------------------------------------------------------
+loop_antipattern.md                         17     140    578       0         7  WARN
+global:examples/global_claude_sample.md     11      82    359       0         0  OK
+---------------------------------------------------------------------------------------
+TOTAL                                       28     222    937       0         7  PASS
+
+SEVERITY  RULE    LOCATION                MESSAGE
+----------------------------------------------------------------------------------------------------------------
+WARNING   RMD008  loop_antipattern.md:5   Global-vs-local conflict (js_package_manager): global:examples/global_claude_sample.md:5 'npm' vs loop_antipattern.md:5 'pnpm'.
+WARNING   RMD008  loop_antipattern.md:6   Global-vs-local conflict (model_routing): global:examples/global_claude_sample.md:6 'local' vs loop_antipattern.md:6 'cloud'.
+WARNING   RMD008  loop_antipattern.md:7   Global-vs-local conflict (execution_autonomy): global:examples/global_claude_sample.md:7 'ask-before-acting' vs loop_antipattern.md:7 'autonomous'.
+WARNING   RMD008  loop_antipattern.md:9   Global-vs-local heading shadow 'Git Workflow': also defined with different rules in global:examples/global_claude_sample.md:9 without explicit override/precedence semantics.
+WARNING   RMD009  loop_antipattern.md:15  Subagent/agent polling loop pattern detected; use event-driven completion notifications instead of polling in a loop.
+WARNING   RMD009  loop_antipattern.md:16  Full-context re-read amplification pattern detected; instruct agents to perform targeted file reads instead of re-reading the entire repo every turn.
+WARNING   RMD009  loop_antipattern.md:17  Unbounded or recursive subagent spawning pattern detected; enforce an explicit maximum subagent count or recursion depth cap.
+----------------------------------------------------------------------------------------------------------------
+PASS: 2 files checked (222 est. tokens, 28 lines); 0 error(s), 7 warning(s).
+```
+
+### 4. Built-In Diagnostic Rules (`rules`)
 
 ```powershell
 rulesmd-lint rules
@@ -140,15 +175,17 @@ rulesmd-lint rules
 
 <!-- verify-cli: rules -->
 ```text
-RULE    SEVERITY  CATEGORY  TITLE
--------------------------------------------------------------------------------
-RMD001  ERROR     links     Broken local file reference
-RMD002  WARNING   budget    Rule file exceeds line or token budget
-RMD003  ERROR     security  Hardcoded secret or local user home path leaked
-RMD004  WARNING   conflict  Structural directive conflict across or within rule files
-RMD005  WARNING   drift     Duplicate Markdown headings or near-duplicate instruction blocks
-RMD006  WARNING   hygiene   Empty rule file, UTF-8 BOM prefix, or unclosed code fence
-RMD007  ERROR     safety    Unsafe prompt or command directive pattern
+RULE    SEVERITY  CATEGORY    TITLE
+---------------------------------------------------------------------------------
+RMD001  ERROR     links       Broken local file reference
+RMD002  WARNING   budget      Rule file exceeds line or token budget
+RMD003  ERROR     security    Hardcoded secret or local user home path leaked
+RMD004  WARNING   conflict    Structural directive conflict across or within rule files
+RMD005  WARNING   drift       Duplicate Markdown headings or near-duplicate instruction blocks
+RMD006  WARNING   hygiene     Empty rule file, UTF-8 BOM prefix, or unclosed code fence
+RMD007  ERROR     safety      Unsafe prompt or command directive pattern
+RMD008  WARNING   conflict    Global-vs-local rule conflict or heading shadowing
+RMD009  WARNING   efficiency  Subagent polling or unbounded re-read loop pattern
 ```
 
 ---
@@ -159,25 +196,28 @@ RMD007  ERROR     safety    Unsafe prompt or command directive pattern
 | :---: | :---: | :--- | :--- |
 | `RMD001` | `ERROR` | Repo-scoped resolution | Broken relative Markdown links `[text](path)`, reference links, or inline local file paths (skips `http://`, `https://`, `mailto:`, `#anchor`, `<placeholders>`) |
 | `RMD002` | `WARNING` (`ERROR` on `--strict`) | `--max-tokens` (`2500`), `--max-lines` (`300`) | Oversized rule files that waste prompt budget and degrade recall |
-| `RMD003` | `ERROR` | Always redacted (`[REDACTED]`) | Hardcoded plaintext secrets, API tokens, private keys, URL credentials, or local machine user home paths (`C:\Users\<name>\`, `/Users/<name>/`, `/home/<name>/`) |
-| `RMD004` | `WARNING` | Negation-aware | Conflicting mandatory directives across/within rule files (`npm`/`pnpm`/`yarn`/`bun`, `pip`/`uv`/`poetry`, `tabs`/`spaces`, `pytest`/`unittest`, `vitest`/`jest`, quotes, semicolons) |
-| `RMD005` | `WARNING` | Jaccard `>= 75%` | Duplicate Markdown headings or near-duplicate instruction blocks across rule files (config drift risk) |
-| `RMD006` | `WARNING` | UTF-8 BOM-safe | Empty rule files, UTF-8 BOM prefixes (`EF BB BF`), or unclosed fenced code blocks (```` ``` ```` / `~~~`) |
+| `RMD003` | `ERROR` | Always redacted (`[REDACTED]`) | Hardcoded plaintext secrets, API tokens, private keys, URL credentials, or local machine user home paths (`C:\Users\<name>\`, `C:\\Users\\<name>\\`, `\\wsl$\...`, `/Users/<name>/`, `/home/<name>/`) |
+| `RMD004` | `WARNING` | Negation-aware | Conflicting mandatory directives across/within repo-local rule files (`npm`/`pnpm`/`yarn`/`bun`, `pip`/`uv`/`poetry`, `tabs`/`spaces`, `pytest`/`unittest`, `vitest`/`jest`, quotes, semicolons, model routing, autonomy) |
+| `RMD005` | `WARNING` | Jaccard `>= 75%` | Duplicate Markdown headings or near-duplicate instruction blocks across repo-local rule files (config drift risk) |
+| `RMD006` | `WARNING` (`ERROR` on UTF-16/NUL) | UTF-8 BOM-safe | Empty rule files, UTF-16/NUL-byte encodings, UTF-8 BOM prefixes (`EF BB BF`), or unclosed fenced code blocks (```` ``` ```` / `~~~`) |
 | `RMD007` | `ERROR` | Prohibition-aware | Unsafe command directives (`curl ... \| bash`, `--no-verify`, `rm -rf /`, `verify=False`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `chmod 777`, force-push to `main`) |
+| `RMD008` | `WARNING` (`ERROR` on `--strict`) | Opt-in (`--global-file` / `--discover-global`) | Global-vs-local directive conflicts (including model routing and execution autonomy) and silent section heading shadowing without explicit override/precedence semantics |
+| `RMD009` | `WARNING` (`ERROR` on `--strict`) | Prohibition & cap-aware | Token-burning subagent polling loops (`poll every`, `while ... sleep`), full-context re-read amplification (`re-read all files on every turn`), and unbounded/recursive subagent spawning |
 
 ---
 
 ## Security & Privacy Guarantees
 
-- **Strictly offline & read-only:** Never makes network calls, never writes or modifies files, never executes shell snippets inside Markdown, and never walks outside `--root`.
-- **Automatic redaction (`[REDACTED]`):** Secret patterns (`KEY`, `TOKEN`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL`, `BEARER`, `PRIVATE`, `DSN`, `WEBHOOK`, `COOKIE`), provider tokens, URL credentials, PEM headers, and local user home paths are scrubbed across `table`, `json`, `sarif`, and `stderr` outputs, enforced by automated canary tests. See [`SECURITY.md`](SECURITY.md).
+- **Strictly offline & read-only:** Never makes network calls, never writes or modifies files, never executes shell snippets inside Markdown, and never walks outside `--root` by default. Global rule auditing (`--global-file`, `--discover-global`) is strictly opt-in and read-only.
+- **Automatic redaction (`[REDACTED]` & `~/`):** Secret patterns (`KEY`, `TOKEN`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL`, `BEARER`, `PRIVATE`, `DSN`, `WEBHOOK`, `COOKIE`), provider tokens, URL credentials, PEM headers, and local user home paths (Windows, escaped Windows, WSL/UNC, macOS, Linux) are scrubbed across `table`, `json`, `sarif`, and `stderr` outputs, enforced by automated canary tests. Global file paths always render with `~/` home-path redaction (`global:~/...`). See [`SECURITY.md`](SECURITY.md).
 
 ---
 
 ## Roadmap to `v1.0.0`
 
-- **`v0.1.0`:** Core `check`, `rules`, and `version` CLI; auto-discovery of 8 coding-agent rule formats; deterministic `RMD001`–`RMD007`; `table`/`json`/`sarif` outputs; zero runtime dependencies.
-- **`v0.2.0`:** Optional `.rulesmd-lint.toml` project config for custom budgets, per-file rule overrides, and monorepo sub-package discovery.
+- **`v0.1.0`–`v0.1.1`:** Core `check`, `rules`, and `version` CLI; auto-discovery of 8 coding-agent rule formats; deterministic `RMD001`–`RMD007`; cross-platform backslash & UTF-16 guards; `table`/`json`/`sarif` outputs; zero runtime dependencies.
+- **`v0.2.0`:** Opt-in hub-and-spoke global-vs-local rule conflict & heading-shadow auditing (`RMD008`), subagent polling / full-context re-read / unbounded spawn efficiency checks (`RMD009`), and WSL/UNC/escaped Windows home-path redaction.
+- **`v0.3.0`:** Optional `.rulesmd-lint.toml` project config for custom budgets, per-file rule overrides, and monorepo sub-package discovery.
 - **`v0.5.0`:** YAML frontmatter schema validation for `.cursor/rules/*.mdc` (`globs`, `alwaysApply`, `description`) and cross-file include verification.
 - **`v1.0.0`:** Stabilized `schema_version: "1.0"` JSON contract and long-term SemVer guarantee.
 

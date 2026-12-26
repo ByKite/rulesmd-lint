@@ -114,6 +114,7 @@ def render_json(report: LintReport) -> str:
             "max_tokens": report.options.max_tokens,
             "max_lines": report.options.max_lines,
             "disabled_rules": sorted(report.options.disabled_rules),
+            "discover_global": report.options.discover_global,
         },
         "summary": {
             "files_checked": len(report.files),
@@ -133,6 +134,7 @@ def render_json(report: LintReport) -> str:
                 "chars": f.char_count,
                 "has_bom": f.has_bom,
                 "is_empty": f.is_empty,
+                "is_global": f.is_global,
                 "errors": f.error_count,
                 "warnings": f.warning_count,
                 "status": f.status,
@@ -215,7 +217,7 @@ def render_sarif(report: LintReport) -> str:
 
 
 def render_rules_table(rules: tuple[RuleSpec, ...] = RULES) -> str:
-    """Render all built-in RMD001-RMD007 diagnostic rules as a readable table."""
+    """Render all built-in RMD001-RMD009 diagnostic rules as a readable table."""
     id_w = max(len("RULE"), *(len(r.rule_id) for r in rules))
     sev_w = max(len("SEVERITY"), *(len(r.default_severity.value.upper()) for r in rules))
     cat_w = max(len("CATEGORY"), *(len(r.category) for r in rules))
@@ -232,7 +234,7 @@ def render_rules_table(rules: tuple[RuleSpec, ...] = RULES) -> str:
 
 
 def render_rules_json(rules: tuple[RuleSpec, ...] = RULES) -> str:
-    """Render all built-in RMD001-RMD007 diagnostic rules as JSON."""
+    """Render all built-in RMD001-RMD009 diagnostic rules as JSON."""
     payload = {
         "schema_version": "1.0",
         "tool": "rulesmd-lint",

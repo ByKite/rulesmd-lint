@@ -26,13 +26,23 @@ def test_cli_version_and_rules(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert main(["rules"]) == 0
     rules_table = capsys.readouterr().out
-    for rid in ("RMD001", "RMD002", "RMD003", "RMD004", "RMD005", "RMD006", "RMD007"):
+    for rid in (
+        "RMD001",
+        "RMD002",
+        "RMD003",
+        "RMD004",
+        "RMD005",
+        "RMD006",
+        "RMD007",
+        "RMD008",
+        "RMD009",
+    ):
         assert rid in rules_table
 
     assert main(["rules", "--format", "json"]) == 0
     rules_data = json.loads(capsys.readouterr().out)
     assert rules_data["schema_version"] == "1.0"
-    assert len(rules_data["rules"]) == 7
+    assert len(rules_data["rules"]) == 9
 
 
 def test_cli_clean_example_all_formats(capsys: pytest.CaptureFixture[str]) -> None:
@@ -82,7 +92,7 @@ def test_cli_broken_example_all_formats_and_redaction(capsys: pytest.CaptureFixt
     assert "devuser" not in raw_sarif
     sarif = json.loads(raw_sarif)
     assert sarif["version"] == "2.1.0"
-    assert len(sarif["runs"][0]["tool"]["driver"]["rules"]) == 7
+    assert len(sarif["runs"][0]["tool"]["driver"]["rules"]) == 9
     assert len(sarif["runs"][0]["results"]) >= 6
 
 

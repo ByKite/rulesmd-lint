@@ -29,7 +29,7 @@ class OperationalError(Exception):
 
 @dataclass(frozen=True)
 class RuleSpec:
-    """Metadata describing a built-in diagnostic rule (RMD001-RMD007)."""
+    """Metadata describing a built-in diagnostic rule (RMD001-RMD009)."""
 
     rule_id: str
     title: str
@@ -48,6 +48,8 @@ class LintOptions:
     max_lines: int = 300
     strict: bool = False
     disabled_rules: frozenset[str] = field(default_factory=frozenset)
+    global_files: tuple[Path, ...] = ()
+    discover_global: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,7 @@ class LoadedRuleFile:
     has_bom: bool
     is_empty: bool
     encoding_issue: str = ""  # "", "utf-16" or "nul-bytes"
+    is_global: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,7 @@ class FileSummary:
     error_count: int
     warning_count: int
     status: str
+    is_global: bool = False
 
 
 @dataclass(frozen=True)

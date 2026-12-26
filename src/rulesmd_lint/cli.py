@@ -70,6 +70,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit rule file path(s) to check instead of auto-discovery (may be repeated).",
     )
     check_p.add_argument(
+        "--global-file",
+        dest="global_files",
+        action="append",
+        nargs="+",
+        default=[],
+        metavar="PATH",
+        help=(
+            "Opt-in global rule file path(s) (e.g. ~/.claude/CLAUDE.md) to compare against "
+            "repository rules for RMD008 conflicts (may be repeated; strictly read-only)."
+        ),
+    )
+    check_p.add_argument(
+        "--discover-global",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in read-only discovery of standard user-home global rule files "
+            "(~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md, ~/.cursor/rules); "
+            "disabled by default."
+        ),
+    )
+    check_p.add_argument(
         "--max-tokens",
         type=int,
         default=2500,
@@ -92,7 +114,10 @@ def build_parser() -> argparse.ArgumentParser:
     check_p.add_argument(
         "--strict",
         action="store_true",
-        help="Promote RMD002 budget warnings to errors and exit 1 on any warning.",
+        help=(
+            "Promote budget, global-conflict, and loop warnings (RMD002, RMD008, RMD009) "
+            "to errors and exit 1 on any warning."
+        ),
     )
     check_p.add_argument(
         "--disable",
@@ -106,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     # rules subcommand
     rules_p = subparsers.add_parser(
         "rules",
-        help="List all built-in diagnostic rules (RMD001-RMD007).",
+        help="List all built-in diagnostic rules (RMD001-RMD009).",
     )
     rules_p.add_argument(
         "--format",
@@ -141,11 +166,14 @@ def _parse_options(args: argparse.Namespace) -> LintOptions:
                     )
                 disabled.add(rid)
 
+    flat_global_files = tuple(Path(item) for group in args.global_files for item in group)
     return LintOptions(
         max_tokens=args.max_tokens,
         max_lines=args.max_lines,
         strict=bool(args.strict),
         disabled_rules=frozenset(disabled),
+        global_files=flat_global_files,
+        discover_global=bool(args.discover_global),
     )
 
 
