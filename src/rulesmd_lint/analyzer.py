@@ -258,18 +258,28 @@ _UNSAFE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 # RMD009: Subagent polling, full-context re-read amplification, and unbounded spawning
 _LOOP_PROHIBITION_RE = re.compile(
-    r"(?i)\b(?:never|do\s+not|don't|don\u2019t|avoid|forbid|forbidden|prohibit|prohibited|"
+    r"(?i)(?:\b(?:never|do\s+not|don't|don\u2019t|avoid|forbid|forbidden|prohibit|prohibited|"
     r"disallowed|must\s+not|should\s+not|banned|instead\s+of|rather\s+than|stop|"
-    r"no\s+polling|anti[- ]?pattern|bad\s+example)\b"
+    r"no\s+polling|anti[- ]?pattern|bad\s+example|"
+    r"no\s+(?:sub-?agents?|agents?|one|tools?|workers?)\s+(?:should|may|must|shall|can))\b"
+    r"|\b(?:bad|wrong|incorrect)\s*:"
+    r"|[\u274c\u2717\u2718\u26d4\U0001f6ab])"
 )
+# A clause break between "instead of"/"rather than" and the match ends the cue's scope:
+# "Instead of waiting for webhooks, poll the API every 10s" still instructs polling.
+_CLAUSE_BREAK_RE = re.compile(r"[,;:]")
 _LOOP_SUFFIX_PROHIBITION_RE = re.compile(
-    r"(?i)^[^.;\n]{0,40}\b(?:is|are)\s+(?:forbidden|prohibited|disallowed|banned|discouraged|"
-    r"not\s+allowed|an?\s+anti[- ]?pattern)\b"
+    r"(?i)^[^.;\n]{0,40}(?:\b(?:is|are)\s+(?:forbidden|prohibited|disallowed|banned|discouraged|"
+    r"not\s+(?:allowed|permitted)|an?\s+anti[- ]?pattern)\b"
+    r"|\b(?:isn't|isn\u2019t|aren't|aren\u2019t)\s+(?:allowed|permitted)\b"
+    r"|\b(?:should|must)\s+(?:be\s+avoided|never\s+be\s+used|not\s+be\s+used)\b"
+    r"|\|\s*(?:not\s+allowed|forbidden|prohibited|banned|disallowed|never|no)\s*\|)"
 )
 _POLLING_LOOP_RE = re.compile(
     r"(?i)(?:"
     r"\bpoll(?:ing)?\s+(?:every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)?|"
     r"in\s+a\s+loop|continuously|repeatedly|until\b)"
+    r"|\bpoll(?:ing)?\s+(?:the\s+)?[^\n.;,]{1,40}?\s+every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)\b"
     r"|\bkeep\s+polling\b"
     r"|\brepeatedly\s+(?:poll|check\s+(?:the\s+)?(?:status|progress|state|output|logs?))\b"
     r"|\b(?:poll|check)\s+(?:the\s+)?(?:(?:sub-?agent|agent|task|job|build|worker|process)\s+)?"
@@ -279,11 +289,17 @@ _POLLING_LOOP_RE = re.compile(
     r"|\bpolling\s+loop\b"
     r"|\b(?:busy[- ]?wait|spin[- ]?wait|loop)\s+(?:and\s+sleep\s+)?until\s+"
     r"[^\n.;]{1,60}\b(?:finish(?:es|ed)?|complete[sd]?|done|ready|exit[sd]?|return[sd]?|terminat(?:es?|ed))\b"
-    r"|\bwhile\b[^\n]*(?:\bsleep\b|\bStart-Sleep\b|\btime\.sleep\b)[^\n]*"
-    r"(?:\bcheck\b|\bstatus\b|\bpoll\b|\bcurl\b|\bget\b|\bps\b|\bwait\b|\btest\b|\bgh\b|\bcat\b|\btail\b|\bdone\b|\})"
-    r"|\bwhile\s+\(?(?:true|:|\$true)\)?\s*[;{]?\s*(?:do\b)?[^\n]*(?:\bsleep\b|\bStart-Sleep\b)"
     r"|\bsleep\s+\d+\s*(?:s|sec|seconds?)?\s+in\s+a\s+loop\b"
     r")"
+)
+# Inline `while ... sleep ... <check>` and `while true ... sleep` loops. Matched with three
+# independent linear searches: the former single regex used two unbounded `[^\n]*` runs and
+# backtracked polynomially (a 60 KB crafted line ran for minutes).
+_WHILE_RE = re.compile(r"(?i)\bwhile\b")
+_WHILE_TRUE_RE = re.compile(r"(?i)\bwhile\s+\(?(?:true|:|\$true)\)?")
+_LOOP_SLEEP_RE = re.compile(r"(?i)\bsleep\b")
+_LOOP_TERMINAL_RE = re.compile(
+    r"(?i)(?:\b(?:check|status|poll|curl|get|ps|wait|test|gh|cat|tail|done)\b|\})"
 )
 _REREAD_AMPLIFICATION_RE = re.compile(
     r"(?i)\b(?:re-?read|read|reload|re-?load|load|ingest|scan)\s+"
@@ -313,7 +329,7 @@ _EXPLICIT_UNBOUNDED_RE = re.compile(
 _EXPLICIT_CAP_RE = re.compile(
     r"(?i)\b(?:max(?:imum)?\s*(?:of\s+)?\d+|at\s+most\s+\d+|up\s+to\s+\d+|"
     r"cap(?:ped)?\s+at\s+\d+|limit(?:ed)?\s+to\s+\d+|"
-    r"max[-_ ]?(?:depth|sub-?agents?|agents?|workers?|iterations?)\s*[:=]\s*\d+|"
+    r"max(?:imum)?[-_ ]?(?:depth|sub-?agents?|agents?|workers?|iterations?)\s*(?:[:=]|of)?\s*\d+|"
     r"depth\s*(?:<=?|:|=|of)\s*\d+)\b"
 )
 _FENCE_LOOP_START_RE = re.compile(r"(?i)^\s*(?:while\b|until\b|for\s*\(\s*;\s*;\s*\))")
@@ -1179,10 +1195,38 @@ def _check_rmd008(
     return findings
 
 
-def _is_prohibited_loop_match(line: str, match: re.Match[str]) -> bool:
-    if _LOOP_PROHIBITION_RE.search(line[: match.start()]):
+def _is_prohibited_loop_match(line: str, start: int, end: int) -> bool:
+    prefix = line[:start]
+    for cue in _LOOP_PROHIBITION_RE.finditer(prefix):
+        if cue.group(0).lower().startswith(("instead", "rather")) and _CLAUSE_BREAK_RE.search(
+            prefix, cue.end()
+        ):
+            continue
         return True
-    return bool(_LOOP_SUFFIX_PROHIBITION_RE.search(line[match.end() :]))
+    return bool(_LOOP_SUFFIX_PROHIBITION_RE.search(line[end:]))
+
+
+def _search_polling_loop(line: str) -> tuple[int, int] | None:
+    """Return the (start, end) span of the leftmost polling-loop pattern in linear time."""
+    spans: list[tuple[int, int]] = []
+    match = _POLLING_LOOP_RE.search(line)
+    if match is not None:
+        spans.append((match.start(), match.end()))
+    while_m = _WHILE_RE.search(line)
+    if while_m is not None:
+        sleep_m = _LOOP_SLEEP_RE.search(line, while_m.end())
+        if sleep_m is not None:
+            # `while ... sleep ... <check>`: the first while and the first sleep after it give
+            # the widest window, so one forward search per token is exhaustive.
+            terminal_m = _LOOP_TERMINAL_RE.search(line, sleep_m.end())
+            if terminal_m is not None:
+                spans.append((while_m.start(), terminal_m.end()))
+        true_m = _WHILE_TRUE_RE.search(line)
+        if true_m is not None:
+            true_sleep = _LOOP_SLEEP_RE.search(line, true_m.end())
+            if true_sleep is not None:
+                spans.append((true_m.start(), true_sleep.end()))
+    return min(spans) if spans else None
 
 
 def _extract_fenced_blocks(lines: tuple[str, ...]) -> list[tuple[int, list[int]]]:
@@ -1239,8 +1283,8 @@ def _check_rmd009(
         if in_fence[line_no - 1]:
             continue
 
-        poll_m = _POLLING_LOOP_RE.search(line)
-        if poll_m and not _is_prohibited_loop_match(line, poll_m):
+        poll_span = _search_polling_loop(line)
+        if poll_span and not _is_prohibited_loop_match(line, *poll_span):
             findings.append(
                 _make_finding(
                     "RMD009",
@@ -1254,7 +1298,7 @@ def _check_rmd009(
             )
 
         reread_m = _REREAD_AMPLIFICATION_RE.search(line)
-        if reread_m and not _is_prohibited_loop_match(line, reread_m):
+        if reread_m and not _is_prohibited_loop_match(line, reread_m.start(), reread_m.end()):
             findings.append(
                 _make_finding(
                     "RMD009",
@@ -1268,7 +1312,7 @@ def _check_rmd009(
             )
 
         spawn_m = _UNBOUNDED_SUBAGENT_RE.search(line)
-        if spawn_m and not _is_prohibited_loop_match(line, spawn_m):
+        if spawn_m and not _is_prohibited_loop_match(line, spawn_m.start(), spawn_m.end()):
             has_cap = bool(_EXPLICIT_CAP_RE.search(line)) and not bool(
                 _EXPLICIT_UNBOUNDED_RE.search(line)
             )
@@ -1315,8 +1359,8 @@ def _check_rmd009(
             b_line = lines[b_idx]
             if _FENCE_COMMENT_RE.match(b_line) and _LOOP_PROHIBITION_RE.search(b_line):
                 continue
-            poll_m = _POLLING_LOOP_RE.search(b_line)
-            if poll_m and not _is_prohibited_loop_match(b_line, poll_m):
+            b_span = _search_polling_loop(b_line)
+            if b_span and not _is_prohibited_loop_match(b_line, *b_span):
                 findings.append(
                     _make_finding(
                         "RMD009",

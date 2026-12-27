@@ -10,9 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`RMD008` (`conflict`, `WARNING` default, `ERROR` under `--strict`):** Detects global-vs-local rule conflicts and silent section heading shadowing across opt-in global instruction files (e.g. `~/.claude/CLAUDE.md`) and repository-local rule files. Covers existing tooling/style domains plus two new agent-governance domains: **model routing** (`local` vs `cloud`) and **execution autonomy** (`autonomous` vs `ask-before-acting`), and flags duplicated headings with differing bodies unless override/precedence semantics are declared. Avoids double-reporting global-vs-local pairs under `RMD004` or `RMD005`.
 - **`RMD009` (`efficiency`, `WARNING` default, `ERROR` under `--strict`):** Detects token-burning instruction patterns: subagent/agent polling loops (prose and shell/PowerShell `while ... sleep` blocks), full-context re-read amplification (`re-read all files on every turn`), and unbounded/recursive subagent spawning without explicit caps, while respecting prohibition cues (`never`, `do not`, `avoid`, `instead of`, etc.) and explicit depth/count caps.
-- Opt-in CLI flags on `check`: `--global-file PATH` (repeatable) and `--discover-global` (default `False`, strictly opt-in read-only discovery of `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.cursor/rules`). Global paths are always home-path redacted (`global:~/...`) across `table`, `json`, and `sarif` outputs.
+- Opt-in CLI flags on `check`: `--global-file PATH` (repeatable) and `--discover-global` (default `False`, strictly opt-in read-only discovery of `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.cursorrules`, and `~/.cursor/rules`). Global paths are always home-path redacted (`global:~/...`) across `table`, `json`, and `sarif` outputs.
 - Enhanced `redactor.py` and `RMD003` to scrub WSL/UNC (`\\wsl$\...`, `\\wsl.localhost\...`, `/mnt/<drive>/Users/...`), SMB UNC user paths, and escaped Windows paths (`C:\\Users\\...`).
 - Synthetic examples (`examples/global_claude_sample.md`, `examples/loop_antipattern.md`) and comprehensive tests in `tests/test_v020_global_and_loops.py`.
+
+### Fixed
+- Home-path redaction also covers user names with spaces (`C:\Users\First Last\...`).
+- Rule-file headings and text are printed with terminal control and Unicode bidi characters replaced by `?` in `table`, `json`, and `sarif` output.
+- A downstream reader that closes the pipe early (`| head`, `Select-Object -First 1`) ends the run quietly with exit code `2` instead of a traceback with exit code `1`.
 
 ## [0.1.1] - 2026-12-20
 

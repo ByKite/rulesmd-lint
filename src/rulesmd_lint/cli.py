@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,7 +19,7 @@ from rulesmd_lint.formatters import (
     render_table,
 )
 from rulesmd_lint.models import ExitCode, LintOptions, OperationalError
-from rulesmd_lint.redactor import redact_text
+from rulesmd_lint.redactor import redact_text, sanitize_output
 from rulesmd_lint.rules import RULES, RULES_BY_ID
 
 
@@ -87,7 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Opt-in read-only discovery of standard user-home global rule files "
-            "(~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md, ~/.cursor/rules); "
+            "(~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md, ~/.cursorrules, "
+            "~/.cursor/rules); "
             "disabled by default."
         ),
     )
@@ -177,8 +179,27 @@ def _parse_options(args: argparse.Namespace) -> LintOptions:
     )
 
 
+def _discard_stdout() -> None:
+    """Point stdout at os.devnull so the interpreter's final flush cannot fail again."""
+    with contextlib.suppress(OSError, ValueError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Main CLI entrypoint returning ExitCode integer."""
+    try:
+        code = _main(argv)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        # The reader closed the pipe early (`| head`, `Select-Object -First 1`): stop quietly
+        # instead of a traceback with exit 1, which CI would read as findings.
+        _discard_stdout()
+        return int(ExitCode.OPERATIONAL_ERROR)
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
     configure_utf8_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -193,9 +214,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.subcommand == "rules":
         if args.format == "json":
-            print(render_rules_json(RULES))
+            print(sanitize_output(render_rules_json(RULES)))
         else:
-            print(render_rules_table(RULES))
+            print(sanitize_output(render_rules_table(RULES)))
         return int(ExitCode.CLEAN)
 
     if args.subcommand == "check":
@@ -208,15 +229,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 options=options,
             )
         except OperationalError as exc:
-            print(f"ERROR: {redact_text(str(exc))}", file=sys.stderr)
+            print(sanitize_output(f"ERROR: {redact_text(str(exc))}"), file=sys.stderr)
             return int(ExitCode.OPERATIONAL_ERROR)
 
         if args.format == "json":
-            print(render_json(report))
+            print(sanitize_output(render_json(report)))
         elif args.format == "sarif":
-            print(render_sarif(report))
+            print(sanitize_output(render_sarif(report)))
         else:
-            print(render_table(report))
+            print(sanitize_output(render_table(report)))
         return int(report.exit_code)
 
     print(f"ERROR: Unknown subcommand '{redact_text(str(args.subcommand))}'.", file=sys.stderr)

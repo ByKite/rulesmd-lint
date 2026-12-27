@@ -54,22 +54,32 @@ BENIGN_KEY_NAMES: frozenset[str] = frozenset(
 _SENSITIVE_KEY_PATTERN = "|".join(SENSITIVE_KEY_WORDS)
 _SENSITIVE_KEY_RE = re.compile(rf"(?i)(?:{_SENSITIVE_KEY_PATTERN})")
 
+# A user-name path segment. Spaces are allowed only when another separator follows
+# ("C:\Users\Jane Doe\x"), so free text like "C:\Users\bob is missing" keeps its tail.
+_USER_SEG = r"(?:[^\\/\s\"'`<>|]+(?: [^\\/\s\"'`<>|]+)*(?=[\\/])|[^\\/\s\"'`<>|]+)"
+
 # Local user home paths (WSL/UNC, /mnt/<drive>/Users, Windows backslash/escaped/forward, POSIX)
 _WSL_HOME_RE = re.compile(
     r"(?i)(?:\\{2,4}|(?<![A-Za-z0-9_:])/{2})wsl(?:\$|\.localhost)"
     r"(?:\\{1,2}|/)[^\\/\s\"'`<>|]+"
     r"(?:\\{1,2}|/)(?:home|Users|mnt(?:\\{1,2}|/)[a-z](?:\\{1,2}|/)Users)"
-    r"(?:\\{1,2}|/)[^\\/\s\"'`<>|]+"
+    r"(?:\\{1,2}|/)" + _USER_SEG
 )
 _UNC_USER_HOME_RE = re.compile(
     r"(?i)(?:\\{2,4}|(?<![A-Za-z0-9_:])/{2})[^\\/\s\"'`<>|]+"
     r"(?:\\{1,2}|/)(?:[a-z]\$(?:\\{1,2}|/))?(?:Users|home)"
-    r"(?:\\{1,2}|/)[^\\/\s\"'`<>|]+"
+    r"(?:\\{1,2}|/)" + _USER_SEG
 )
-_MNT_USER_HOME_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])/mnt/[a-z]/Users/[^/\s\"'`<>|]+")
-_WIN_USER_PATH_RE = re.compile(r"(?i)[A-Za-z]:\\{1,2}Users\\{1,2}[^\\/\s\"'`<>|]+")
-_WIN_USER_FWD_RE = re.compile(r"(?i)[A-Za-z]:/Users/[^\\/\s\"'`<>|]+")
-_POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'`<>|]+")
+_MNT_USER_HOME_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])/mnt/[a-z]/Users/" + _USER_SEG)
+_WIN_USER_PATH_RE = re.compile(r"(?i)[A-Za-z]:\\{1,2}Users\\{1,2}" + _USER_SEG)
+_WIN_USER_FWD_RE = re.compile(r"(?i)[A-Za-z]:/Users/" + _USER_SEG)
+_POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/" + _USER_SEG)
+
+# C0/C1 controls (ANSI escapes start with ESC) and Unicode bidi controls ("Trojan Source")
+# from repository rule files must never reach a terminal or a JSON/SARIF viewer.
+_UNSAFE_OUTPUT_RE = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
 
 # Secret patterns scrubbed from any output text
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
@@ -158,6 +168,11 @@ def _replace_cli_flag(match: re.Match[str]) -> str:
     if not is_sensitive_key(flag):
         return match.group(0)
     return f"{flag} {REDACTED}"
+
+
+def sanitize_output(text: str) -> str:
+    """Replace terminal control and bidi characters (keeping tab and newline) with '?'."""
+    return _UNSAFE_OUTPUT_RE.sub("?", text)
 
 
 def redact_text(text: str) -> str:

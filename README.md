@@ -50,7 +50,8 @@ rulesmd-lint check --root examples/broken_repo
 # Enforce strict budgets, global conflicts, and loop checks (promotes RMD002/RMD008/RMD009 to errors)
 rulesmd-lint check --root . --max-tokens 2000 --max-lines 250 --strict
 
-# Opt-in hub-and-spoke comparison against an explicit global rule file or standard ~/.claude etc.
+# Opt-in comparison against an explicit global file, or discovery of ~/.claude/CLAUDE.md,
+# ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md, ~/.cursorrules and ~/.cursor/rules
 rulesmd-lint check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md
 rulesmd-lint check --root . --discover-global
 
