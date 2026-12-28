@@ -29,7 +29,7 @@ class OperationalError(Exception):
 
 @dataclass(frozen=True)
 class RuleSpec:
-    """Metadata describing a built-in diagnostic rule (RMD001-RMD009)."""
+    """Metadata describing a built-in diagnostic rule (RMD001-RMD010)."""
 
     rule_id: str
     title: str

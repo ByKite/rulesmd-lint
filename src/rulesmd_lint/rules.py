@@ -1,4 +1,4 @@
-"""Built-in diagnostic rule registry (RMD001-RMD009)."""
+"""Built-in diagnostic rule registry (RMD001-RMD010)."""
 
 from __future__ import annotations
 
@@ -142,6 +142,23 @@ RULES: tuple[RuleSpec, ...] = (
             "perform targeted file reads, and enforce explicit iteration/subagent caps."
         ),
         help_uri=f"{_DOCS_BASE}#rmd009",
+    ),
+    RuleSpec(
+        rule_id="RMD010",
+        title="Hidden Unicode prompt injection or stealth instruction smuggling",
+        default_severity=Severity.ERROR,
+        category="security",
+        summary=(
+            "Rule file contains invisible Unicode smuggling payloads (Unicode Tags "
+            "U+E0000-U+E007F, Variation Selectors Supplement U+E0100-U+E01EF, Bidi Trojan "
+            "Source overrides/isolates, suspicious zero-width characters) or stealth "
+            "prompt-override directives hidden inside HTML comments."
+        ),
+        remediation=(
+            "Remove invisible Unicode control/tag characters and hidden HTML comment override "
+            "directives; keep all agent instructions visible in plain UTF-8 text."
+        ),
+        help_uri=f"{_DOCS_BASE}#rmd010",
     ),
 )
 

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from rulesmd_lint.models import LoadedRuleFile, OperationalError
-from rulesmd_lint.redactor import redact_home_prefix, redact_path, redact_text
+from rulesmd_lint.redactor import redact_home_prefix, redact_path, redact_text, sanitize_output
 from rulesmd_lint.tokenizer import estimate_tokens
 
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB safety cap per rule file
@@ -69,7 +69,7 @@ def _load_rule_file(
     is_empty = normalized.strip() == ""
 
     return LoadedRuleFile(
-        display_path=redact_path(display_path),
+        display_path=sanitize_output(redact_path(display_path)),
         resolved_path=resolved_path,
         content=normalized,
         lines=lines,
@@ -87,7 +87,7 @@ def _load_rule_file(
 def format_root_label(root: Path) -> str:
     """Create a privacy-safe display label for the checked repository root."""
     raw = str(root).replace("\\", "/")
-    return redact_path(raw) if raw else "."
+    return sanitize_output(redact_path(raw)) if raw else "."
 
 
 def _resolve_home_dir(home_dir: Path | None) -> Path:
@@ -115,26 +115,26 @@ def format_global_display_path(
         home_resolved = home_dir.resolve()
         if resolved_path.is_relative_to(home_resolved):
             rel = resolved_path.relative_to(home_resolved).as_posix()
-            return f"global:~/{redact_text(rel)}"
+            return sanitize_output(f"global:~/{redact_text(rel)}")
 
     raw_str = str(raw_fp)
     tilde_path = redact_home_prefix(raw_str)
     if raw_str.startswith(("~/", "~\\")) or raw_str == "~":
-        return f"global:{redact_text(tilde_path)}"
+        return sanitize_output(f"global:{redact_text(tilde_path)}")
 
     if raw_fp.is_absolute():
         if tilde_path != raw_str.replace("\\", "/"):
-            return f"global:{redact_text(tilde_path)}"
+            return sanitize_output(f"global:{redact_text(tilde_path)}")
         try:
             real_home = _resolve_home_dir(None)
             if resolved_path.is_relative_to(real_home):
                 rel = resolved_path.relative_to(real_home).as_posix()
-                return f"global:~/{redact_text(rel)}"
+                return sanitize_output(f"global:~/{redact_text(rel)}")
         except (OSError, RuntimeError):
             pass
-        return f"global:{redact_text(tilde_path)}"
+        return sanitize_output(f"global:{redact_text(tilde_path)}")
 
-    return f"global:{redact_text(tilde_path)}"
+    return sanitize_output(f"global:{redact_text(tilde_path)}")
 
 
 def discover_global_rule_files(

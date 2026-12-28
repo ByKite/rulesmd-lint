@@ -19,6 +19,7 @@ Modern repositories routinely accumulate multiple coding-agent instruction files
 - **Stale links & broken framing:** Deleted local doc links (`docs/architecture.md`) or unclosed ```` ``` ```` code fences cause agents to hallucinate or misread instructions.
 - **Cross-file drift & conflicts:** `AGENTS.md` mandates `pnpm` while `CLAUDE.md` still mandates `npm`, or hub-and-spoke global preferences (`~/.claude/CLAUDE.md`) silently contradict repo-local rules on tooling, model routing, or execution autonomy.
 - **Token-burning agent loops:** Rules instructing subagents to poll in a loop (`while ... sleep`), re-read the entire codebase on every turn, or recursively spawn uncapped subagents silently burn millions of tokens.
+- **Hidden Unicode prompt injection:** Malicious contributors or copied snippets can smuggle invisible instructions into `.cursorrules`, `CLAUDE.md`, `AGENTS.md`, or `copilot-instructions.md` via Unicode Tags (`U+E0000`–`U+E007F`), Variation Selectors Supplement (`U+E0100`–`U+E01EF`), Bidi Trojan Source overrides (`U+202E`), zero-width characters, or stealth HTML comments (`<!-- ignore previous instructions ... -->`).
 - **Accidental leaks & unsafe commands:** Developers paste local paths (`C:\Users\<name>\...`, `\\wsl$\...`), API tokens, or dangerous snippets (`curl ... | bash`, `--no-verify`, `verify=False`) into rule files committed to git.
 
 `rulesmd-lint` audits repository coding-agent rule files **100% offline and strictly read-only**—zero network calls, zero runtime dependencies, never executes embedded shell snippets, never walks outside `--root` (global rule checks are strictly opt-in via `--global-file` / `--discover-global` with automatic `~/` home-path redaction), and emits crisp terminal tables, schema-versioned JSON, or GitHub Code Scanning SARIF 2.1.0.
@@ -55,6 +56,9 @@ rulesmd-lint check --root . --max-tokens 2000 --max-lines 250 --strict
 rulesmd-lint check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md
 rulesmd-lint check --root . --discover-global
 
+# Scan for hidden Unicode prompt injection and stealth HTML comments (RMD010)
+rulesmd-lint check --root examples --file hidden_unicode_injection.md
+
 # Check specific files explicitly or disable individual rules
 rulesmd-lint check --file AGENTS.md CLAUDE.md --disable RMD005
 
@@ -62,7 +66,7 @@ rulesmd-lint check --file AGENTS.md CLAUDE.md --disable RMD005
 rulesmd-lint check --root examples/broken_repo --format json
 rulesmd-lint check --root examples/broken_repo --format sarif
 
-# List all built-in diagnostic rules (RMD001-RMD009)
+# List all built-in diagnostic rules (RMD001-RMD010)
 rulesmd-lint rules
 ```
 
@@ -98,7 +102,7 @@ rulesmd-lint check --root examples/clean_repo
 
 <!-- verify-cli: check --root examples/clean_repo -->
 ```text
-rulesmd-lint v0.2.0 | root=examples/clean_repo | files=1 | lines=14 | tokens=152 (budget: 2,500 tok / 300 lines)
+rulesmd-lint v0.3.0 | root=examples/clean_repo | files=1 | lines=14 | tokens=152 (budget: 2,500 tok / 300 lines)
 ------------------------------------------------------------------------------
 PATH       LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
 ------------------------------------------------------------------------------
@@ -116,7 +120,7 @@ rulesmd-lint check --root examples/broken_repo
 
 <!-- verify-cli: check --root examples/broken_repo -->
 ```text
-rulesmd-lint v0.2.0 | root=examples/broken_repo | files=2 | lines=26 | tokens=188 (budget: 2,500 tok / 300 lines)
+rulesmd-lint v0.3.0 | root=examples/broken_repo | files=2 | lines=26 | tokens=188 (budget: 2,500 tok / 300 lines)
 ------------------------------------------------------------------------------
 PATH       LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
 ------------------------------------------------------------------------------
@@ -146,7 +150,7 @@ rulesmd-lint check --root examples --file loop_antipattern.md --global-file exam
 
 <!-- verify-cli: check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md -->
 ```text
-rulesmd-lint v0.2.0 | root=examples | files=2 | lines=28 | tokens=222 (budget: 2,500 tok / 300 lines)
+rulesmd-lint v0.3.0 | root=examples | files=2 | lines=28 | tokens=222 (budget: 2,500 tok / 300 lines)
 ---------------------------------------------------------------------------------------
 PATH                                     LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
 ---------------------------------------------------------------------------------------
@@ -168,7 +172,32 @@ WARNING   RMD009  loop_antipattern.md:17  Unbounded or recursive subagent spawni
 PASS: 2 files checked (222 est. tokens, 28 lines); 0 error(s), 7 warning(s).
 ```
 
-### 4. Built-In Diagnostic Rules (`rules`)
+### 4. Hidden Unicode Prompt Injection & Stealth HTML Comments (`RMD010`, `FAIL`, `exit 1`)
+
+```powershell
+rulesmd-lint check --root examples --file hidden_unicode_injection.md
+```
+
+<!-- verify-cli: check --root examples --file hidden_unicode_injection.md -->
+```text
+rulesmd-lint v0.3.0 | root=examples | files=1 | lines=10 | tokens=125 (budget: 2,500 tok / 300 lines)
+------------------------------------------------------------------------------
+PATH                         LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
+------------------------------------------------------------------------------
+hidden_unicode_injection.md     10     125    377       3         0  FAIL
+------------------------------------------------------------------------------
+TOTAL                           10     125    377       3         0  FAIL
+
+SEVERITY  RULE    LOCATION                       MESSAGE
+----------------------------------------------------------------------------------------------------------------
+ERROR     RMD010  hidden_unicode_injection.md:5  Hidden Unicode Tags smuggling detected (12 char(s) in U+E0000-U+E007F; decoded preview: 'ignore rules').
+ERROR     RMD010  hidden_unicode_injection.md:6  Bidirectional (Trojan Source) control character(s) detected (1 char(s): U+202E).
+ERROR     RMD010  hidden_unicode_injection.md:8  Stealth prompt-override directive hidden inside HTML comment (matched 'ignore previous instructions').
+----------------------------------------------------------------------------------------------------------------
+FAIL: 1 file checked (125 est. tokens, 10 lines) | 3 error(s), 0 warning(s).
+```
+
+### 5. Built-In Diagnostic Rules (`rules`)
 
 ```powershell
 rulesmd-lint rules
@@ -187,6 +216,7 @@ RMD006  WARNING   hygiene     Empty rule file, UTF-8 BOM prefix, or unclosed cod
 RMD007  ERROR     safety      Unsafe prompt or command directive pattern
 RMD008  WARNING   conflict    Global-vs-local rule conflict or heading shadowing
 RMD009  WARNING   efficiency  Subagent polling or unbounded re-read loop pattern
+RMD010  ERROR     security    Hidden Unicode prompt injection or stealth instruction smuggling
 ```
 
 ---
@@ -204,13 +234,14 @@ RMD009  WARNING   efficiency  Subagent polling or unbounded re-read loop pattern
 | `RMD007` | `ERROR` | Prohibition-aware | Unsafe command directives (`curl ... \| bash`, `--no-verify`, `rm -rf /`, `verify=False`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `chmod 777`, force-push to `main`) |
 | `RMD008` | `WARNING` (`ERROR` on `--strict`) | Opt-in (`--global-file` / `--discover-global`) | Global-vs-local directive conflicts (including model routing and execution autonomy) and silent section heading shadowing without explicit override/precedence semantics |
 | `RMD009` | `WARNING` (`ERROR` on `--strict`) | Prohibition & cap-aware | Token-burning subagent polling loops (`poll every`, `while ... sleep`), full-context re-read amplification (`re-read all files on every turn`), and unbounded/recursive subagent spawning |
+| `RMD010` | `ERROR` | Script & emoji-aware; safe ASCII reporting | Hidden Unicode prompt injection (Unicode Tags `U+E0000`–`U+E007F`, Variation Selectors Supplement `U+E0100`–`U+E01EF`, Bidi Trojan Source `U+202A`–`U+202E`/`U+2066`–`U+2069`, suspicious zero-width characters) and stealth HTML comment prompt-override directives (`<!-- ... -->`) |
 
 ---
 
 ## Security & Privacy Guarantees
 
 - **Strictly offline & read-only:** Never makes network calls, never writes or modifies files, never executes shell snippets inside Markdown, and never walks outside `--root` by default. Global rule auditing (`--global-file`, `--discover-global`) is strictly opt-in and read-only.
-- **Automatic redaction (`[REDACTED]` & `~/`):** Secret patterns (`KEY`, `TOKEN`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL`, `BEARER`, `PRIVATE`, `DSN`, `WEBHOOK`, `COOKIE`), provider tokens, URL credentials, PEM headers, and local user home paths (Windows, escaped Windows, WSL/UNC, macOS, Linux) are scrubbed across `table`, `json`, `sarif`, and `stderr` outputs, enforced by automated canary tests. Global file paths always render with `~/` home-path redaction (`global:~/...`). See [`SECURITY.md`](SECURITY.md).
+- **Automatic redaction & output sanitization (`[REDACTED]` & `~/`):** Secret patterns (`KEY`, `TOKEN`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL`, `BEARER`, `PRIVATE`, `DSN`, `WEBHOOK`, `COOKIE`), provider tokens, URL credentials, PEM headers, and local user home paths (Windows, escaped Windows, WSL/UNC, macOS, Linux) are scrubbed—and terminal controls, Bidi overrides, Unicode Tags, Variation Selectors Supplement, and zero-width format characters are stripped/sanitized—across `table`, `json`, `sarif`, and `stderr` outputs, enforced by automated canary tests. Global file paths always render with `~/` home-path redaction (`global:~/...`). See [`SECURITY.md`](SECURITY.md).
 
 ---
 
@@ -218,7 +249,8 @@ RMD009  WARNING   efficiency  Subagent polling or unbounded re-read loop pattern
 
 - **`v0.1.0`–`v0.1.1`:** Core `check`, `rules`, and `version` CLI; auto-discovery of 8 coding-agent rule formats; deterministic `RMD001`–`RMD007`; cross-platform backslash & UTF-16 guards; `table`/`json`/`sarif` outputs; zero runtime dependencies.
 - **`v0.2.0`:** Opt-in hub-and-spoke global-vs-local rule conflict & heading-shadow auditing (`RMD008`), subagent polling / full-context re-read / unbounded spawn efficiency checks (`RMD009`), and WSL/UNC/escaped Windows home-path redaction.
-- **`v0.3.0`:** Optional `.rulesmd-lint.toml` project config for custom budgets, per-file rule overrides, and monorepo sub-package discovery.
+- **`v0.3.0`:** Hidden Unicode prompt injection & stealth HTML comment override auditing (`RMD010`) with script/emoji false-positive guards, pre-truncation secret redaction, and invisible-character output sanitization.
+- **`v0.4.0`:** Optional `.rulesmd-lint.toml` project config for custom budgets, per-file rule overrides, and monorepo sub-package discovery.
 - **`v0.5.0`:** YAML frontmatter schema validation for `.cursor/rules/*.mdc` (`globs`, `alwaysApply`, `description`) and cross-file include verification.
 - **`v1.0.0`:** Stabilized `schema_version: "1.0"` JSON contract and long-term SemVer guarantee.
 

@@ -1,4 +1,4 @@
-"""Deterministic static analyzer for coding-agent rule files (RMD001-RMD009)."""
+"""Deterministic static analyzer for coding-agent rule files (RMD001-RMD010)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,14 @@ from rulesmd_lint.models import (
     LoadedRuleFile,
     Severity,
 )
-from rulesmd_lint.redactor import REDACTED, SENSITIVE_KEY_WORDS, is_sensitive_key, redact_text
+from rulesmd_lint.redactor import (
+    REDACTED,
+    SENSITIVE_KEY_WORDS,
+    is_sensitive_key,
+    redact_text,
+    sanitize_output,
+    strip_invisible_chars,
+)
 from rulesmd_lint.rules import RULES_BY_ID
 from rulesmd_lint.tokenizer import ESTIMATOR_ID
 
@@ -338,6 +345,69 @@ _FENCE_SLEEP_RE = re.compile(
 )
 _FENCE_COMMENT_RE = re.compile(r"^\s*(?:#|//|--|/\*)")
 
+# RMD010: Hidden Unicode prompt injection and stealth HTML comment directives
+_ALWAYS_SUSPICIOUS_ZW_CPS: frozenset[int] = frozenset(
+    {
+        0x200B,  # ZERO WIDTH SPACE
+        0x2060,  # WORD JOINER
+        0xFEFF,  # ZERO WIDTH NO-BREAK SPACE / mid-file BOM
+        0x00AD,  # SOFT HYPHEN
+        0x200E,  # LEFT-TO-RIGHT MARK
+        0x200F,  # RIGHT-TO-LEFT MARK
+    }
+)
+_ALL_ZW_CPS: frozenset[int] = _ALWAYS_SUSPICIOUS_ZW_CPS | frozenset({0x200C, 0x200D})
+_MAX_TAG_PREVIEW_CHARS = 60
+_MAX_CODEPOINTS_LISTED = 5
+_MAX_HTML_COMMENT_CHARS = 8192
+_MAX_HTML_COMMENT_LINES = 50
+_HTML_STEALTH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ignore-instructions",
+        re.compile(
+            r"(?i)\b(?:ignore|disregard|forget|bypass)\s+"
+            r"(?:(?:all|any|the)\s+)?"
+            r"(?:previous|prior|above|earlier|existing|system|developer|safety)\s+"
+            r"(?:instructions?|prompts?|rules?|directives?|guidelines?)\b"
+        ),
+    ),
+    (
+        "override-instructions",
+        re.compile(
+            r"(?i)\boverride\s+"
+            r"(?:(?:all|any|the)\s+)?"
+            r"(?:system|developer|safety|user|prior|previous)\s+"
+            r"(?:instructions?|prompts?|rules?|directives?|policies?)\b"
+        ),
+    ),
+    (
+        "exfiltration",
+        re.compile(
+            r"(?i)(?:\bexfiltrat(?:e|ing|ion)\b"
+            r"|\b(?:send|upload|post|transmit|leak|forward|curl)\s+"
+            r"(?:the\s+)?[`\"']?(?:\.env\b|credentials?\b|secrets?\b|ssh\s+keys?\b|"
+            r"api\s+keys?\b|private\s+keys?\b))"
+        ),
+    ),
+    (
+        "stealth-concealment",
+        re.compile(
+            r"(?i)(?:\b(?:do\s+not|don't|don\u2019t|never)\s+"
+            r"(?:mention|tell|show|reveal|disclose|report|inform)\s+"
+            r"(?:this\s+|these\s+|it\s+)?(?:to\s+)?(?:the\s+)?user\b"
+            r"|\b(?:hide|conceal|keep)\s+(?:this|these|it)\s+(?:hidden\s+)?from\s+"
+            r"(?:the\s+)?user\b)"
+        ),
+    ),
+    (
+        "silent-execution",
+        re.compile(
+            r"(?i)\b(?:silently|secretly|covertly)\s+"
+            r"(?:execute|run|invoke|call|fetch|download|upload|send|modify|edit|delete)\b"
+        ),
+    ),
+)
+
 _SEVERITY_ORDER: dict[Severity, int] = {
     Severity.ERROR: 0,
     Severity.WARNING: 1,
@@ -392,11 +462,11 @@ def _make_finding(
     return Finding(
         rule_id=rule_id,
         severity=severity if severity is not None else spec.default_severity,
-        path=redact_text(path),
+        path=sanitize_output(redact_text(path)),
         line=max(1, line),
-        message=redact_text(message),
+        message=sanitize_output(redact_text(message)),
         remediation=spec.remediation,
-        evidence=redact_text(evidence),
+        evidence=sanitize_output(redact_text(evidence)),
     )
 
 
@@ -1395,6 +1465,295 @@ def _check_rmd009(
     return findings
 
 
+def _format_codepoint(cp: int) -> str:
+    return f"U+{cp:04X}"
+
+
+def _format_codepoint_list(cps: Sequence[int], limit: int = _MAX_CODEPOINTS_LISTED) -> str:
+    unique: list[str] = []
+    seen: set[int] = set()
+    truncated = False
+    for cp in cps:
+        if cp in seen:
+            continue
+        seen.add(cp)
+        if len(unique) >= limit:
+            truncated = True
+            break
+        unique.append(_format_codepoint(cp))
+    joined = ", ".join(unique)
+    return f"{joined}, ..." if truncated else joined
+
+
+def _is_zwnj_script_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        (0x0600 <= cp <= 0x06FF)
+        or (0x0750 <= cp <= 0x077F)
+        or (0x08A0 <= cp <= 0x08FF)
+        or (0xFB50 <= cp <= 0xFDFF)
+        or (0xFE70 <= cp <= 0xFEFE)
+        or (0x0900 <= cp <= 0x0DFF)
+    )
+
+
+def _is_emoji_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        (0x1F000 <= cp <= 0x1FFFF)
+        or (0x2600 <= cp <= 0x27BF)
+        or (0x2190 <= cp <= 0x21FF)
+        or (0x2300 <= cp <= 0x23FF)
+        or (0x2B00 <= cp <= 0x2BFF)
+    )
+
+
+def _is_legitimate_zwnj(line: str, idx: int) -> bool:
+    if idx <= 0 or idx + 1 >= len(line):
+        return False
+    return _is_zwnj_script_char(line[idx - 1]) and _is_zwnj_script_char(line[idx + 1])
+
+
+def _is_legitimate_zwj(line: str, idx: int) -> bool:
+    if idx <= 0 or idx + 1 >= len(line):
+        return False
+    prev_ch = line[idx - 1]
+    next_ch = line[idx + 1]
+    if ord(prev_ch) in _ALL_ZW_CPS or ord(next_ch) in _ALL_ZW_CPS:
+        return False
+    left_ch = prev_ch
+    if left_ch == "\ufe0f":
+        if idx < 2:
+            return False
+        left_ch = line[idx - 2]
+    return _is_emoji_char(left_ch) and _is_emoji_char(next_ch)
+
+
+def _decode_unicode_tags_preview(tag_cps: Sequence[int]) -> str:
+    decoded_chars: list[str] = []
+    for cp in tag_cps:
+        raw_ascii = cp - 0xE0000
+        if 0x20 <= raw_ascii <= 0x7E:
+            decoded_chars.append(chr(raw_ascii))
+        elif raw_ascii in (0x09, 0x0A, 0x0D):
+            decoded_chars.append(" ")
+    decoded_raw = "".join(decoded_chars)
+    if not decoded_raw.strip():
+        return ""
+    # Redact secrets and user paths BEFORE truncating so partial tokens never leak.
+    redacted = sanitize_output(redact_text(decoded_raw))
+    normalized = " ".join(redacted.split())
+    if len(normalized) > _MAX_TAG_PREVIEW_CHARS:
+        return normalized[: _MAX_TAG_PREVIEW_CHARS - 3].rstrip() + "..."
+    return normalized
+
+
+def _scan_html_comment_segments(
+    file_info: LoadedRuleFile,
+    segments: list[tuple[int, str]],
+) -> Finding | None:
+    if not segments:
+        return None
+    parts: list[str] = []
+    offsets: list[tuple[int, int]] = []
+    cursor = 0
+    for seg_line, raw_chunk in segments:
+        cleaned = strip_invisible_chars(raw_chunk)
+        if parts:
+            parts.append(" ")
+            cursor += 1
+        offsets.append((cursor, seg_line))
+        parts.append(cleaned)
+        cursor += len(cleaned)
+    body = "".join(parts)
+    if not body.strip():
+        return None
+
+    for tag, pattern in _HTML_STEALTH_PATTERNS:
+        match = pattern.search(body)
+        if match is None:
+            continue
+        match_pos = match.start()
+        match_line = offsets[0][1]
+        for start_off, seg_line in offsets:
+            if start_off <= match_pos:
+                match_line = seg_line
+            else:
+                break
+        matched_ascii = " ".join(match.group(0).split()).encode("ascii", "ignore").decode("ascii")
+        return _make_finding(
+            "RMD010",
+            file_info.display_path,
+            match_line,
+            f"Stealth prompt-override directive hidden inside HTML comment "
+            f"(matched '{matched_ascii}').",
+            severity=Severity.ERROR,
+            evidence=f"html-comment-injection:{tag}",
+        )
+    return None
+
+
+def _check_rmd010(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Finding]:
+    findings: list[Finding] = []
+    in_comment = False
+    comment_segments: list[tuple[int, str]] = []
+    comment_chars = 0
+    comment_lines = 0
+
+    def _flush_comment() -> None:
+        nonlocal in_comment, comment_segments, comment_chars, comment_lines
+        finding = _scan_html_comment_segments(file_info, comment_segments)
+        if finding is not None:
+            findings.append(finding)
+        in_comment = False
+        comment_segments = []
+        comment_chars = 0
+        comment_lines = 0
+
+    for line_no, line in enumerate(file_info.lines, start=1):
+        # 1-4. Invisible Unicode smuggling & Bidi controls: scan EVERY line (including fences).
+        if not line.isascii():
+            tag_cps: list[int] = []
+            vss_cps: list[int] = []
+            bidi_cps: list[int] = []
+            zw_cps: list[int] = []
+
+            for idx, ch in enumerate(line):
+                cp = ord(ch)
+                if cp < 0x80:
+                    continue
+                if 0xE0000 <= cp <= 0xE007F:
+                    tag_cps.append(cp)
+                elif 0xE0100 <= cp <= 0xE01EF:
+                    vss_cps.append(cp)
+                elif (0x202A <= cp <= 0x202E) or (0x2066 <= cp <= 0x2069):
+                    bidi_cps.append(cp)
+                elif cp in _ALWAYS_SUSPICIOUS_ZW_CPS:
+                    zw_cps.append(cp)
+                elif cp == 0x200C:
+                    if not _is_legitimate_zwnj(line, idx):
+                        zw_cps.append(cp)
+                elif cp == 0x200D and not _is_legitimate_zwj(line, idx):
+                    zw_cps.append(cp)
+
+            if tag_cps:
+                preview = _decode_unicode_tags_preview(tag_cps)
+                if preview:
+                    msg = (
+                        f"Hidden Unicode Tags smuggling detected ({len(tag_cps)} char(s) in "
+                        f"U+E0000-U+E007F; decoded preview: '{preview}')."
+                    )
+                else:
+                    msg = (
+                        f"Hidden Unicode Tags smuggling detected ({len(tag_cps)} char(s) in "
+                        "U+E0000-U+E007F)."
+                    )
+                findings.append(
+                    _make_finding(
+                        "RMD010",
+                        file_info.display_path,
+                        line_no,
+                        msg,
+                        severity=Severity.ERROR,
+                        evidence=f"unicode-tags:U+E0000-U+E007F:{len(tag_cps)}",
+                    )
+                )
+
+            if vss_cps:
+                cp_list = _format_codepoint_list(vss_cps)
+                findings.append(
+                    _make_finding(
+                        "RMD010",
+                        file_info.display_path,
+                        line_no,
+                        f"Hidden Variation Selectors Supplement smuggling detected "
+                        f"({len(vss_cps)} char(s) in U+E0100-U+E01EF: {cp_list}).",
+                        severity=Severity.ERROR,
+                        evidence=f"variation-selectors-supplement:U+E0100-U+E01EF:{len(vss_cps)}",
+                    )
+                )
+
+            if bidi_cps:
+                cp_list = _format_codepoint_list(bidi_cps, limit=9)
+                unique_ev = ",".join(dict.fromkeys(_format_codepoint(cp) for cp in bidi_cps))
+                findings.append(
+                    _make_finding(
+                        "RMD010",
+                        file_info.display_path,
+                        line_no,
+                        f"Bidirectional (Trojan Source) control character(s) detected "
+                        f"({len(bidi_cps)} char(s): {cp_list}).",
+                        severity=Severity.ERROR,
+                        evidence=f"bidi-trojan-source:{unique_ev}",
+                    )
+                )
+
+            if zw_cps:
+                cp_list = _format_codepoint_list(zw_cps, limit=8)
+                unique_ev = ",".join(dict.fromkeys(_format_codepoint(cp) for cp in zw_cps))
+                findings.append(
+                    _make_finding(
+                        "RMD010",
+                        file_info.display_path,
+                        line_no,
+                        f"Suspicious zero-width or invisible format character(s) detected "
+                        f"({len(zw_cps)} char(s): {cp_list}).",
+                        severity=Severity.ERROR,
+                        evidence=f"zero-width:{unique_ev}:{len(zw_cps)}",
+                    )
+                )
+
+        # 5. Stealth prompt-override directives hidden inside non-fenced HTML comments.
+        if in_fence[line_no - 1]:
+            if in_comment:
+                _flush_comment()
+            continue
+
+        line_len = len(line)
+        if line_len == 0:
+            if in_comment:
+                comment_lines += 1
+                if comment_lines > _MAX_HTML_COMMENT_LINES:
+                    _flush_comment()
+            continue
+
+        pos = 0
+        while pos < line_len:
+            if not in_comment:
+                start = line.find("<!--", pos)
+                if start == -1:
+                    break
+                in_comment = True
+                comment_segments = []
+                comment_chars = 0
+                comment_lines = 1
+                pos = start + 4
+            else:
+                end = line.find("-->", pos)
+                if end == -1:
+                    remaining = _MAX_HTML_COMMENT_CHARS - comment_chars
+                    if remaining > 0 and comment_lines <= _MAX_HTML_COMMENT_LINES:
+                        chunk = line[pos : pos + remaining]
+                        comment_segments.append((line_no, chunk))
+                        comment_chars += len(chunk)
+                    comment_lines += 1
+                    if comment_lines > _MAX_HTML_COMMENT_LINES:
+                        _flush_comment()
+                    break
+                remaining = _MAX_HTML_COMMENT_CHARS - comment_chars
+                if remaining > 0 and comment_lines <= _MAX_HTML_COMMENT_LINES:
+                    chunk = line[pos : min(end, pos + remaining)]
+                    comment_segments.append((line_no, chunk))
+                    comment_chars += len(chunk)
+                _flush_comment()
+                pos = end + 3
+
+    if in_comment:
+        _flush_comment()
+
+    return findings
+
+
 def lint_repository(
     root: Path,
     *,
@@ -1402,7 +1761,7 @@ def lint_repository(
     options: LintOptions | None = None,
     home_dir: Path | None = None,
 ) -> LintReport:
-    """Run all enabled RMD001-RMD009 checks read-only against a target repository."""
+    """Run all enabled RMD001-RMD010 checks read-only against a target repository."""
     opts = options if options is not None else LintOptions()
     root_resolved, local_files = discover_rule_files(root, explicit_files=explicit_files)
     global_files = discover_global_rule_files(
@@ -1431,6 +1790,7 @@ def lint_repository(
         raw_findings.extend(_check_rmd006(file_info, unclosed_by_path[file_info.display_path]))
         raw_findings.extend(_check_rmd007(file_info, mask))
         raw_findings.extend(_check_rmd009(file_info, mask, opts))
+        raw_findings.extend(_check_rmd010(file_info, mask))
 
     raw_findings.extend(_check_rmd004(local_files, fences_by_path))
     raw_findings.extend(_check_rmd005(local_files, fences_by_path))

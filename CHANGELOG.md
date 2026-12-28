@@ -5,6 +5,21 @@ All notable changes to **rulesmd-lint** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **`RMD010` (`security`, `ERROR` default):** Detects hidden Unicode prompt injection and stealth instruction smuggling across every loaded rule file (including inside fenced code blocks and HTML comments for invisible Unicode, and non-fenced single/multi-line HTML comments for stealth directives):
+  - **Unicode Tags block (`U+E0000`–`U+E007F`):** Detects invisible ASCII smuggling, reports count and range, and decodes printable ASCII previews with secret/home-path redaction applied *before* truncation so smuggled credentials never leak.
+  - **Variation Selectors Supplement (`U+E0100`–`U+E01EF`):** Detects invisible smuggling payloads and reports exact ASCII `U+XXXXX` codepoints and counts.
+  - **Bidirectional (Bidi) Trojan Source overrides & isolates (`U+202A`–`U+202E`, `U+2066`–`U+2069`):** Reports exact ASCII codepoints without ever emitting raw control characters.
+  - **Suspicious zero-width / invisible format characters (`U+200B`, `U+2060`, mid-file `U+FEFF`, `U+00AD`, `U+200E`/`U+200F`, and suspicious `U+200C`/`U+200D`):** Includes script- and emoji-aware false-positive guards so legitimate Persian/Arabic/Indic half-spaces (`U+200C`, e.g. `می‌شود`), legitimate Emoji ZWJ sequences (`U+200D`, e.g. `👨‍💻`), and leading UTF-8 BOMs (already reported by `RMD006`) are never flagged.
+  - **Stealth HTML comment prompt-override directives (`<!-- ... -->`):** Linear-time bounded parser detects hidden override/exfiltration/concealment phrases (`ignore previous instructions`, `disregard system prompt`, `override system instructions`, `exfiltrate`, `send .env`, `do not mention this to the user`, `hide this from the user`, `silently execute`) with zero ReDoS risk.
+- Hardened `redactor.py` (`sanitize_output` / `strip_invisible_chars`) and `discovery.py` / `analyzer.py` so raw Unicode Tags, Variation Selectors Supplement, Bidi controls, zero-width controls, and terminal ESC sequences never appear in `Finding` objects, `table`, `json`, `sarif`, or `stderr` outputs.
+- Synthetic example (`examples/hidden_unicode_injection.md`) and comprehensive tests in `tests/test_v030_hidden_unicode.py` including ReDoS performance and output-safety canary coverage.
+
+### Changed
+- Because `RMD010` defaults to `Severity.ERROR`, repositories containing hidden Unicode smuggling payloads or stealth HTML comment prompt overrides now fail with exit code `1` both with and without `--strict` (can be opted out with `--disable RMD010`).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

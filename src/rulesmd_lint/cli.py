@@ -133,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     # rules subcommand
     rules_p = subparsers.add_parser(
         "rules",
-        help="List all built-in diagnostic rules (RMD001-RMD009).",
+        help="List all built-in diagnostic rules (RMD001-RMD010).",
     )
     rules_p.add_argument(
         "--format",
@@ -240,5 +240,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             print(sanitize_output(render_table(report)))
         return int(report.exit_code)
 
-    print(f"ERROR: Unknown subcommand '{redact_text(str(args.subcommand))}'.", file=sys.stderr)
+    print(
+        sanitize_output(f"ERROR: Unknown subcommand '{redact_text(str(args.subcommand))}'."),
+        file=sys.stderr,
+    )
     return int(ExitCode.OPERATIONAL_ERROR)

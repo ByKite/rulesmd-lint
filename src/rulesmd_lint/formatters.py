@@ -217,7 +217,7 @@ def render_sarif(report: LintReport) -> str:
 
 
 def render_rules_table(rules: tuple[RuleSpec, ...] = RULES) -> str:
-    """Render all built-in RMD001-RMD009 diagnostic rules as a readable table."""
+    """Render all built-in RMD001-RMD010 diagnostic rules as a readable table."""
     id_w = max(len("RULE"), *(len(r.rule_id) for r in rules))
     sev_w = max(len("SEVERITY"), *(len(r.default_severity.value.upper()) for r in rules))
     cat_w = max(len("CATEGORY"), *(len(r.category) for r in rules))
@@ -234,7 +234,7 @@ def render_rules_table(rules: tuple[RuleSpec, ...] = RULES) -> str:
 
 
 def render_rules_json(rules: tuple[RuleSpec, ...] = RULES) -> str:
-    """Render all built-in RMD001-RMD009 diagnostic rules as JSON."""
+    """Render all built-in RMD001-RMD010 diagnostic rules as JSON."""
     payload = {
         "schema_version": "1.0",
         "tool": "rulesmd-lint",

@@ -80,6 +80,11 @@ _POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/" + _USER_SEG)
 _UNSAFE_OUTPUT_RE = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
 )
+# Invisible smuggling and zero-width format characters (Unicode Tags, Variation Selectors
+# Supplement, soft hyphen, ZWSP/ZWNJ/ZWJ, word joiner, BOM/ZWNBSP) stripped from outputs.
+_INVISIBLE_OUTPUT_RE = re.compile(
+    "[\u00ad\u200b-\u200d\u2060\ufeff\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
 
 # Secret patterns scrubbed from any output text
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
@@ -89,12 +94,12 @@ _JSON_SECRET_KV_RE = re.compile(
     rf"""(?i)("([^"]*(?:{_SENSITIVE_KEY_PATTERN})[^"]*)"\s*:\s*")([^"]*)(")"""
 )
 _SECRET_KV_RE = re.compile(
-    rf"(?i)(--?[A-Z0-9_.-]*(?:{_SENSITIVE_KEY_PATTERN})[A-Z0-9_.-]*"
+    rf"(?i)((?<![A-Za-z0-9_.-])--?[A-Z0-9_.-]*(?:{_SENSITIVE_KEY_PATTERN})[A-Z0-9_.-]*"
     rf"|\b[A-Z0-9_.-]*(?:{_SENSITIVE_KEY_PATTERN})[A-Z0-9_.-]*)"
     r"""\s*([:=])\s*(\[REDACTED\]|"[^"]*"|'[^']*'|[^\s,;&"'`\]}]+)"""
 )
 _CLI_SECRET_FLAG_RE = re.compile(
-    rf"(?i)(--?[A-Za-z0-9_-]*(?:{_SENSITIVE_KEY_PATTERN})[A-Za-z0-9_-]*)"
+    rf"(?i)((?<![A-Za-z0-9_-])--?[A-Za-z0-9_-]*(?:{_SENSITIVE_KEY_PATTERN})[A-Za-z0-9_-]*)"
     r"""\s+(\[REDACTED\]|[^\s"';,`]+)"""
 )
 _PROVIDER_TOKEN_RE = re.compile(
@@ -170,9 +175,16 @@ def _replace_cli_flag(match: re.Match[str]) -> str:
     return f"{flag} {REDACTED}"
 
 
+def strip_invisible_chars(text: str) -> str:
+    """Strip invisible Unicode Tags, Variation Selectors Supplement, and zero-width chars."""
+    if not text:
+        return text
+    return _INVISIBLE_OUTPUT_RE.sub("", text)
+
+
 def sanitize_output(text: str) -> str:
-    """Replace terminal control and bidi characters (keeping tab and newline) with '?'."""
-    return _UNSAFE_OUTPUT_RE.sub("?", text)
+    """Strip invisible smuggling/zero-width chars and replace terminal/bidi controls with '?'."""
+    return _UNSAFE_OUTPUT_RE.sub("?", _INVISIBLE_OUTPUT_RE.sub("", text))
 
 
 def redact_text(text: str) -> str:
