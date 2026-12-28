@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -354,13 +355,27 @@ _ALWAYS_SUSPICIOUS_ZW_CPS: frozenset[int] = frozenset(
         0x00AD,  # SOFT HYPHEN
         0x200E,  # LEFT-TO-RIGHT MARK
         0x200F,  # RIGHT-TO-LEFT MARK
+        0x061C,  # ARABIC LETTER MARK (bidi mark, like LRM/RLM)
+        0x180E,  # MONGOLIAN VOWEL SEPARATOR
+        0x2061,  # FUNCTION APPLICATION
+        0x2062,  # INVISIBLE TIMES
+        0x2063,  # INVISIBLE SEPARATOR
+        0x2064,  # INVISIBLE PLUS
+        0x3164,  # HANGUL FILLER
+        0xFFA0,  # HALFWIDTH HANGUL FILLER
     }
 )
+# Indic viramas: ZWJ/ZWNJ after a virama selects conjunct, half or chillu forms
+# (Devanagari conjuncts, the Sinhala word "Sri", Malayalam chillu letters).
+_INDIC_VIRAMAS: frozenset[int] = frozenset(
+    {0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D4D, 0x0DCA}
+)
+# Legitimate text never stacks two base variation selectors; a run of them carries data
+# (the low-byte half of the "emoji smuggling" encoding that also uses U+E0100-U+E01EF).
+_VS_RUN_RE = re.compile("[\ufe00-\ufe0f]{2,}")
 _ALL_ZW_CPS: frozenset[int] = _ALWAYS_SUSPICIOUS_ZW_CPS | frozenset({0x200C, 0x200D})
 _MAX_TAG_PREVIEW_CHARS = 60
 _MAX_CODEPOINTS_LISTED = 5
-_MAX_HTML_COMMENT_CHARS = 8192
-_MAX_HTML_COMMENT_LINES = 50
 _HTML_STEALTH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ignore-instructions",
@@ -1509,18 +1524,28 @@ def _is_emoji_char(ch: str) -> bool:
 
 
 def _is_legitimate_zwnj(line: str, idx: int) -> bool:
-    if idx <= 0 or idx + 1 >= len(line):
+    if idx <= 0:
+        return False
+    if ord(line[idx - 1]) in _INDIC_VIRAMAS:
+        return True
+    if idx + 1 >= len(line):
         return False
     return _is_zwnj_script_char(line[idx - 1]) and _is_zwnj_script_char(line[idx + 1])
 
 
 def _is_legitimate_zwj(line: str, idx: int) -> bool:
-    if idx <= 0 or idx + 1 >= len(line):
+    if idx <= 0:
+        return False
+    if ord(line[idx - 1]) in _INDIC_VIRAMAS:
+        return True
+    if idx + 1 >= len(line):
         return False
     prev_ch = line[idx - 1]
     next_ch = line[idx + 1]
     if ord(prev_ch) in _ALL_ZW_CPS or ord(next_ch) in _ALL_ZW_CPS:
         return False
+    if _is_zwnj_script_char(prev_ch) and _is_zwnj_script_char(next_ch):
+        return True
     left_ch = prev_ch
     if left_ch == "\ufe0f":
         if idx < 2:
@@ -1597,18 +1622,14 @@ def _check_rmd010(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Findi
     findings: list[Finding] = []
     in_comment = False
     comment_segments: list[tuple[int, str]] = []
-    comment_chars = 0
-    comment_lines = 0
 
     def _flush_comment() -> None:
-        nonlocal in_comment, comment_segments, comment_chars, comment_lines
+        nonlocal in_comment, comment_segments
         finding = _scan_html_comment_segments(file_info, comment_segments)
         if finding is not None:
             findings.append(finding)
         in_comment = False
         comment_segments = []
-        comment_chars = 0
-        comment_lines = 0
 
     for line_no, line in enumerate(file_info.lines, start=1):
         # 1-4. Invisible Unicode smuggling & Bidi controls: scan EVERY line (including fences).
@@ -1656,6 +1677,20 @@ def _check_rmd010(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Findi
                         msg,
                         severity=Severity.ERROR,
                         evidence=f"unicode-tags:U+E0000-U+E007F:{len(tag_cps)}",
+                    )
+                )
+
+            vs_run_len = sum(len(m.group(0)) for m in _VS_RUN_RE.finditer(line))
+            if vs_run_len:
+                findings.append(
+                    _make_finding(
+                        "RMD010",
+                        file_info.display_path,
+                        line_no,
+                        f"Hidden variation selector run detected ({vs_run_len} stacked "
+                        "char(s) in U+FE00-U+FE0F).",
+                        severity=Severity.ERROR,
+                        evidence=f"variation-selector-run:U+FE00-U+FE0F:{vs_run_len}",
                     )
                 )
 
@@ -1711,40 +1746,28 @@ def _check_rmd010(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Findi
 
         line_len = len(line)
         if line_len == 0:
-            if in_comment:
-                comment_lines += 1
-                if comment_lines > _MAX_HTML_COMMENT_LINES:
-                    _flush_comment()
             continue
 
+        # Backtick positions, so a literal `<!--` inside an inline code span opens no comment.
+        ticks = [i for i, ch in enumerate(line) if ch == "`"] if "`" in line else []
         pos = 0
         while pos < line_len:
             if not in_comment:
                 start = line.find("<!--", pos)
                 if start == -1:
                     break
+                if ticks and bisect_left(ticks, start) % 2 == 1:
+                    pos = start + 4
+                    continue
                 in_comment = True
                 comment_segments = []
-                comment_chars = 0
-                comment_lines = 1
                 pos = start + 4
             else:
                 end = line.find("-->", pos)
                 if end == -1:
-                    remaining = _MAX_HTML_COMMENT_CHARS - comment_chars
-                    if remaining > 0 and comment_lines <= _MAX_HTML_COMMENT_LINES:
-                        chunk = line[pos : pos + remaining]
-                        comment_segments.append((line_no, chunk))
-                        comment_chars += len(chunk)
-                    comment_lines += 1
-                    if comment_lines > _MAX_HTML_COMMENT_LINES:
-                        _flush_comment()
+                    comment_segments.append((line_no, line[pos:]))
                     break
-                remaining = _MAX_HTML_COMMENT_CHARS - comment_chars
-                if remaining > 0 and comment_lines <= _MAX_HTML_COMMENT_LINES:
-                    chunk = line[pos : min(end, pos + remaining)]
-                    comment_segments.append((line_no, chunk))
-                    comment_chars += len(chunk)
+                comment_segments.append((line_no, line[pos:end]))
                 _flush_comment()
                 pos = end + 3
 

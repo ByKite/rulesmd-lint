@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hardened `redactor.py` (`sanitize_output` / `strip_invisible_chars`) and `discovery.py` / `analyzer.py` so raw Unicode Tags, Variation Selectors Supplement, Bidi controls, zero-width controls, and terminal ESC sequences never appear in `Finding` objects, `table`, `json`, `sarif`, or `stderr` outputs.
 - Synthetic example (`examples/hidden_unicode_injection.md`) and comprehensive tests in `tests/test_v030_hidden_unicode.py` including ReDoS performance and output-safety canary coverage.
 
+### Fixed (pre-release audit)
+- `RMD010` scans whole HTML comments: padding a comment past 8 KiB or 50 lines no longer hides a directive placed after the padding.
+- `RMD010` no longer flags Indic `U+200D`/`U+200C` after a virama (Devanagari conjuncts, Sinhala "Sri", Malayalam chillu forms) or `U+200D` between Arabic/Indic letters.
+- `RMD010` also reports `U+061C`, `U+180E`, `U+2061`-`U+2064`, `U+3164`, `U+FFA0` and stacked base variation selectors (`U+FE00`-`U+FE0F`).
+- A literal `` `<!--` `` inside an inline code span no longer opens an HTML comment.
+- Secret and home-path redaction ignores invisible characters placed inside a value.
+
 ### Changed
 - Because `RMD010` defaults to `Severity.ERROR`, repositories containing hidden Unicode smuggling payloads or stealth HTML comment prompt overrides now fail with exit code `1` both with and without `--strict` (can be opted out with `--disable RMD010`).
 

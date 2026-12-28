@@ -83,7 +83,7 @@ _UNSAFE_OUTPUT_RE = re.compile(
 # Invisible smuggling and zero-width format characters (Unicode Tags, Variation Selectors
 # Supplement, soft hyphen, ZWSP/ZWNJ/ZWJ, word joiner, BOM/ZWNBSP) stripped from outputs.
 _INVISIBLE_OUTPUT_RE = re.compile(
-    "[\u00ad\u200b-\u200d\u2060\ufeff\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+    "[\u00ad\u180e\u200b-\u200d\u2060-\u2064\u3164\ufeff\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 
 # Secret patterns scrubbed from any output text
@@ -191,7 +191,9 @@ def redact_text(text: str) -> str:
     """Scrub user home paths and sensitive secret tokens from output messages."""
     if not text:
         return text
-    out = redact_path(text)
+    # Drop invisible characters first: "API_\u00adKEY=..." or "ghp_\u200b..." would dodge the
+    # patterns below and reappear intact once sanitize_output strips the invisible char.
+    out = redact_path(strip_invisible_chars(text))
     out = _PRIVATE_KEY_RE.sub(REDACTED, out)
     out = _URL_CREDS_RE.sub(lambda m: f"{m.group(1)}{REDACTED}@", out)
     out = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
