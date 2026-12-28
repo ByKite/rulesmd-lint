@@ -1,0 +1,40 @@
+# rulesmd-lint
+
+> Offline, strictly read-only, zero-dependency Python CLI linting coding-agent rule files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CODEX.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `copilot-instructions.md`, `.windsurfrules`) for hidden Unicode prompt injections (`RMD010`), subagent polling loops (`RMD009`), opt-in global conflicts (`RMD008`), token budgets, broken links, leaks, and unsafe directives (`RMD001`-`RMD010`, MIT).
+
+## Install & Run (Official PyPI Only)
+
+- Zero-install via `uvx`: `uvx rulesmd-lint check --root . --format json`
+- Or via `pip`: `pip install rulesmd-lint`
+- Safety contract: zero runtime dependencies (`stdlib` only), zero network calls, never executes embedded commands, strictly scoped to `--root` by default (global checks require explicit `--global-file` / `--discover-global`), strips invisible/control characters and redacts secrets & home paths across `table`, `json`, and `sarif`.
+
+## Common Agent Commands
+
+```bash
+# Audit all repository coding-agent rule files (JSON output for agent parsing)
+rulesmd-lint check --root . --format json
+
+# Enforce strict budgets, global conflicts, and loop checks
+rulesmd-lint check --root . --max-tokens 2000 --max-lines 250 --strict --format json
+
+# Opt-in comparison against global agent rules (~/.claude/CLAUDE.md, etc.)
+rulesmd-lint check --root . --discover-global --format json
+
+# Emit SARIF 2.1.0 for GitHub Code Scanning
+rulesmd-lint check --root . --format sarif
+
+# List all built-in rules (RMD001-RMD010)
+rulesmd-lint rules
+```
+
+## Exit Codes
+
+- `0`: Clean (0 errors; and 0 warnings when `--strict` is set).
+- `1`: Findings detected.
+- `2`: Operational or validation error (missing root, UTF-16 encoding, invalid CLI flags).
+
+## Links
+
+- Repository: https://github.com/Peyman-Neliman/rulesmd-lint
+- PyPI: https://pypi.org/project/rulesmd-lint/
+- Portfolio Index: https://peyman-neliman.github.io/llms.txt

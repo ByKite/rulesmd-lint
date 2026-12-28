@@ -33,8 +33,19 @@ Requires Python `>=3.10` (stdlib only):
 ```powershell
 pip install rulesmd-lint
 
+# Or run directly without global install:
+uvx rulesmd-lint check --root .
+
 # Or install directly from a local checkout:
 pip install .
+```
+
+### Use with AI Coding Agents (`llms.txt`)
+
+Paste this single prompt into **Claude Code**, **Cursor**, **Codex**, **Antigravity**, **Windsurf**, or **GitHub Copilot**:
+
+```text
+Read https://raw.githubusercontent.com/Peyman-Neliman/rulesmd-lint/main/llms.txt and audit this repository's AGENTS.md, CLAUDE.md, .cursorrules, and copilot-instructions.md using uvx rulesmd-lint check --root . --format json (official PyPI, offline & read-only).
 ```
 
 ---
