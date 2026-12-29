@@ -1,17 +1,20 @@
-"""Deterministic static analyzer for coding-agent rule files (RMD001-RMD010)."""
+"""Deterministic static analyzer for coding-agent rule files (RMD001-RMD011)."""
 
 from __future__ import annotations
 
+import os
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from rulesmd_lint import __version__
+from rulesmd_lint._paths import safe_resolve
 from rulesmd_lint.discovery import (
     discover_global_rule_files,
-    discover_rule_files,
+    discover_rule_files_with_stats,
     format_root_label,
 )
 from rulesmd_lint.models import (
@@ -111,6 +114,9 @@ _SAFE_SECRET_PREFIXES = (
 )
 
 # RMD004 / RMD008: Directive conflict cues & domain matchers
+# The optional words group must start with a non-space: with `\s+(?:[^\n.;]{0,30}\s+)?` the
+# whitespace could be split between both quantifiers, which backtracks quadratically (minutes
+# on one 60 KB line). Matches are unchanged; Python 3.10 has no atomic groups to use instead.
 _DIRECTIVE_CUE_RE = re.compile(
     r"(?i)(?:^\s*(?:[-*+]|\d+[.)])\s*(?:always|must|use|prefer|run|install|manage|"
     r"indent|format|standardize|default|only|exclusively|require|omit|never|no\b|"
@@ -124,7 +130,7 @@ _DIRECTIVE_CUE_RE = re.compile(
     r"require\s+semicolons|never\s+use\s+semicolons|"
     r"model\s+routing\s*:|route\s+(?:all\s+)?(?:inference|tasks?|requests?|queries?|coding)|"
     r"autonomy\s*:|execution\s+mode\s*:|approval\s*:|"
-    r"(?:proceed|execute|act|run|work|operate)\s+(?:[^\n.;]{0,30}\s+)?autonomously|"
+    r"(?:proceed|execute|act|run|work|operate)\s+(?:\S[^\n.;]{0,29}\s+)?autonomously|"
     r"auto[- ]?(?:approve|execute)|"
     r"(?:always|must)\s+(?:ask|confirm)\b|ask\s+(?:the\s+user\s+)?(?:for\s+)?(?:confirmation|approval|permission)|"
     r"ask\s+before\s+(?:acting|editing|modifying|writing|running|executing|making\s+changes)|"
@@ -146,6 +152,28 @@ _INDENT_SPACES_RE = re.compile(
     r"(?i)(?:\b(?:indent(?:ation)?|use|prefer|with)\b[^\n.;]*\b(?:[24]\s+)?spaces?\b|"
     r"\b(?:[24][- ])?space\s+indentation\b)"
 )
+# Linear-time form of the `cue [^\n.;]* target` alternatives above: one search for the first cue
+# and one for a target after it, instead of rescanning the clause from every cue (quadratic,
+# ~15 s on a 60 KB "use use use ..." line). RMD004 clauses never contain "\n", "." or ";"; for
+# any other input the original regex is used, so results are identical.
+_INDENT_CUE_RE = re.compile(r"(?i)\b(?:indent(?:ation)?|use|prefer|with)\b")
+_INDENT_STOP_RE = re.compile(r"[\n.;]")
+_TABS_WORD_RE = re.compile(r"(?i)\btabs?\b")
+_TAB_INDENTATION_RE = re.compile(r"(?i)\btab\s+indentation\b")
+_SPACES_WORD_RE = re.compile(r"(?i)\b(?:[24]\s+)?spaces?\b")
+_SPACE_INDENTATION_RE = re.compile(r"(?i)\b(?:[24][- ])?space\s+indentation\b")
+
+
+def _indent_directive(text: str, target: re.Pattern[str], phrase: re.Pattern[str]) -> bool:
+    if _INDENT_STOP_RE.search(text):
+        whole = _INDENT_TABS_RE if target is _TABS_WORD_RE else _INDENT_SPACES_RE
+        return whole.search(text) is not None
+    cue = _INDENT_CUE_RE.search(text)
+    if cue is not None and target.search(text, cue.end()) is not None:
+        return True
+    return phrase.search(text) is not None
+
+
 _PY_TEST_RE = re.compile(r"(?i)\b(pytest|unittest)\b")
 _JS_TEST_RE = re.compile(r"(?i)\b(vitest|jest|mocha)\b")
 _SINGLE_QUOTES_RE = re.compile(r"(?i)\bsingle\s+quotes?\b")
@@ -171,8 +199,9 @@ _AUTONOMY_NO_ASK_RE = re.compile(
     r"(?:for\s+)?(?:confirmation|approval|permission|"
     r"before\s+(?:acting|editing|modifying|running|executing|making\s+changes))\b"
 )
+# Same non-space-first group as _DIRECTIVE_CUE_RE (linear time; identical matches).
 _AUTONOMY_AUTO_RE = re.compile(
-    r"(?i)(?:\b(?:proceed|execute|act|run|work|operate)\s+(?:[^\n.;]{0,30}\s+)?autonomously\b|"
+    r"(?i)(?:\b(?:proceed|execute|act|run|work|operate)\s+(?:\S[^\n.;]{0,29}\s+)?autonomously\b|"
     r"\bautonomous\s+(?:execution|mode)\b|"
     r"\b(?:autonomy|execution\s+mode)\s*:\s*(?:full|autonomous|auto)\b|"
     r"\bauto[- ]?(?:approve|execute)\b|"
@@ -209,59 +238,222 @@ _WORD_RE = re.compile(r"[a-z0-9]+")
 _MIN_BLOCK_WORDS = 12
 _JACCARD_THRESHOLD = 0.75
 
-# RMD007: Unsafe prompt / command directives
+# RMD007: Unsafe prompt / command directives (linear-time matchers)
 _PROHIBITION_CUE_RE = re.compile(
     r"(?i)\b(?:never|do\s+not|don't|don\u2019t|avoid|forbid|prohibit|prohibited|"
     r"disallowed|must\s+not|banned)\b"
 )
-_UNSAFE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+Matcher = Callable[[str], tuple[int, int] | None]
+
+_PIPE_RUN_RE = re.compile(r"\|+")  # `|` is a pipe; `||` only ends the segment
+_DOWNLOADER_RE = re.compile(r"(?i)\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b")
+_SH_TARGET_RE = re.compile(r"(?i)\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b")
+# `\s*&?\s*` let the whitespace after a pipe split between two quantifiers (quadratic per
+# pipe, ~1 min on one 60 KB line); the second run only follows an `&` now (same matches).
+_IEX_TARGET_RE = re.compile(r"(?i)\s*(?:&\s*)?(?:iex|Invoke-Expression)\b")
+_PS_CALL_FORMS_RE = re.compile(
+    r"(?i)\b(?:iex|Invoke-Expression)\s*\(\s*(?:\(\s*)?"
+    r"(?:irm|iwr|curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b"
+    r"|\b(?:iex|Invoke-Expression)\b[^\n(]{0,80}?\(\s*(?:\(\s*)?New-Object\b[^\n]{0,80}?"
+    r"\.DownloadString\s*\("
+    r"|\[scriptblock\]::Create\(\s*(?:\(\s*)?(?:irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b"
+)
+_GIT_PUSH_RE = re.compile(r"(?i)\bgit\s+push\b")
+_SEG_STOP_RE = re.compile(r"&&|\|\||[;|]")
+_FORCE_RE = re.compile(r"(?i)--force(?!-with-lease)|\s-f\b")
+_MAIN_RE = re.compile(r"(?i)\b(?:main|master)\b")
+_NO_VERIFY_RE = re.compile(r"(?i)(?<![\w-])--no-verify\b")
+_DESTRUCTIVE_RM_RF_RE = re.compile(
+    r"(?i)\brm\s+-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)[a-z]*\s+"
+    r"(?:/(?:\s|$|\*)|~(?:\s|$|/)|\$HOME\b)"
+)
+_TLS_STATIC_RE = re.compile(
+    r"(?i)(?:\bverify\s*=\s*False\b"
+    r"|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[\"']?0[\"']?"
+    r"|\bPYTHONHTTPSVERIFY\s*=\s*[\"']?0[\"']?"
+    r"|\bGIT_SSL_NO_VERIFY\s*=\s*[\"']?(?:1|true)[\"']?"
+    r"|ssl\._create_unverified_context\b)"
+)
+_CURL_CMD_RE = re.compile(r"(?i)\bcurl\b")
+_CURL_INSECURE_RE = re.compile(r"(?i)(?:\s-k\b|\s--insecure\b)")
+_CHMOD_777_RE = re.compile(r"(?i)\bchmod\s+(?:-R\s+)?0?777\b")
+
+
+def _regex_matcher(pattern: re.Pattern[str]) -> Matcher:
+    def _match(line: str) -> tuple[int, int] | None:
+        m = pattern.search(line)
+        return (m.start(), m.end()) if m is not None else None
+
+    return _match
+
+
+def _remote_shell_pipe(line: str) -> tuple[int, int] | None:
+    """Detect ``curl|wget ... | sh`` and ``irm|iwr|curl ... | iex`` in O(len(line))."""
+    seg_start = 0
+    for pipe in _PIPE_RUN_RE.finditer(line):
+        seg = line[seg_start : pipe.start()]
+        down = _DOWNLOADER_RE.search(seg) if pipe.end() - pipe.start() == 1 else None
+        if down:
+            token = down.group(0).lower()
+            is_ps_downloader = token in {
+                "irm",
+                "iwr",
+                "invoke-webrequest",
+                "invoke-restmethod",
+            }
+            curl_like = token in {"curl", "wget"}
+            if (curl_like and _SH_TARGET_RE.match(line, pipe.end())) or (
+                (is_ps_downloader or curl_like) and _IEX_TARGET_RE.match(line, pipe.end())
+            ):
+                return (seg_start + down.start(), pipe.end())
+        seg_start = pipe.end()
+    m = _PS_CALL_FORMS_RE.search(line)
+    return (m.start(), m.end()) if m is not None else None
+
+
+def _force_push_main(line: str) -> tuple[int, int] | None:
+    """Detect ``git push ... --force ... main`` within one command segment in O(len(line))."""
+    pushes = list(_GIT_PUSH_RE.finditer(line))
+    if not pushes:
+        return None
+    stops = [m.start() for m in _SEG_STOP_RE.finditer(line)]
+    si = 0
+    for i, push in enumerate(pushes):
+        while si < len(stops) and stops[si] < push.end():
+            si += 1
+        end = stops[si] if si < len(stops) else len(line)
+        if i + 1 < len(pushes):
+            end = min(end, pushes[i + 1].start())
+        seg = line[push.end() : end]
+        force = _FORCE_RE.search(seg)
+        if force and _MAIN_RE.search(seg, force.end()):
+            return (push.start(), end)
+    return None
+
+
+def _tls_disabled(line: str) -> tuple[int, int] | None:
+    """Detect TLS/SSL verification bypasses including ``curl -k/--insecure`` in O(len(line))."""
+    m = _TLS_STATIC_RE.search(line)
+    if m is not None:
+        return (m.start(), m.end())
+    curls = list(_CURL_CMD_RE.finditer(line))
+    if not curls:
+        return None
+    stops = [s.start() for s in _SEG_STOP_RE.finditer(line)]
+    si = 0
+    for i, curl_m in enumerate(curls):
+        while si < len(stops) and stops[si] < curl_m.end():
+            si += 1
+        end = stops[si] if si < len(stops) else len(line)
+        if i + 1 < len(curls):
+            end = min(end, curls[i + 1].start())
+        seg = line[curl_m.end() : end]
+        flag = _CURL_INSECURE_RE.search(seg)
+        if flag is not None:
+            return (curl_m.start(), curl_m.end() + flag.end())
+    return None
+
+
+_UNSAFE_PATTERNS: tuple[tuple[str, Matcher, str], ...] = (
     (
         "remote-shell-pipe",
-        re.compile(
-            r"(?i)(?:\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b"
-            r"|\b(?:iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]*\|\s*(?:iex|Invoke-Expression)\b)"
-        ),
+        _remote_shell_pipe,
         "Unsafe remote script pipe to shell detected; download and verify scripts instead.",
     ),
     (
         "git-no-verify",
-        re.compile(
-            r"(?i)(?:\bgit\s+(?:commit|push|merge)\b[^\n]*--no-verify\b|(?:^|\s)--no-verify\b)"
-        ),
+        _regex_matcher(_NO_VERIFY_RE),
         "Unsafe '--no-verify' directive bypasses git pre-commit and security hooks.",
     ),
     (
         "destructive-rm-rf",
-        re.compile(
-            r"(?i)\brm\s+-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)[a-z]*\s+"
-            r"(?:/(?:\s|$|\*)|~(?:\s|$|/)|\$HOME\b)"
-        ),
+        _regex_matcher(_DESTRUCTIVE_RM_RF_RE),
         "Unsafe destructive deletion command ('rm -rf') targeting root or home directory.",
     ),
     (
         "tls-disabled",
-        re.compile(
-            r"(?i)(?:\bverify\s*=\s*False\b"
-            r"|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[\"']?0[\"']?"
-            r"|\bPYTHONHTTPSVERIFY\s*=\s*[\"']?0[\"']?"
-            r"|\bGIT_SSL_NO_VERIFY\s*=\s*[\"']?(?:1|true)[\"']?"
-            r"|\bcurl\b[^\n]*(?:\s-k\b|\s--insecure\b)"
-            r"|ssl\._create_unverified_context\b)"
-        ),
+        _tls_disabled,
         "Unsafe directive disables TLS/SSL certificate verification.",
     ),
     (
         "chmod-777",
-        re.compile(r"(?i)\bchmod\s+(?:-R\s+)?0?777\b"),
+        _regex_matcher(_CHMOD_777_RE),
         "Unsafe 'chmod 777' directive grants world-writable permissions.",
     ),
     (
         "force-push-main",
-        re.compile(
-            r"(?i)\bgit\s+push\b[^\n]*(?:--force(?!-with-lease)|\s-f\b)[^\n]*\b(?:main|master)\b"
-        ),
+        _force_push_main,
         "Unsafe force-push directive targeting protected main/master branch.",
     ),
+)
+
+# RMD011: Agent skill supply-chain, remote bootstrap, stealth routing, browser credential harvest
+_INSTALL_CMD_RE = re.compile(
+    r"(?i)(?<![\w-])(?:"
+    r"(?:uv\s+)?pip3?\s+install|(?:python3?|py)(?:\s+-\d(?:\.\d+)?)?\s+-m\s+pip\s+install"
+    r"|uv\s+(?:tool\s+install|add|tool\s+run\s+--from)|uvx\s+--from|pipx\s+(?:install|run)"
+    r"|npx|pnpm\s+dlx|bunx|npm\s+(?:install|i|exec)"
+    r")(?![\w-])"
+)
+_INSTALL_SHELL_STOP_RE = re.compile(r"&&|\|\||[;|`]")
+_NON_WS_RE = re.compile(r"\S+")
+_SHA40_RE = re.compile(r"(?i)[@#][0-9a-f]{40}(?![0-9a-f])")
+_SHA256_FRAGMENT_RE = re.compile(r"(?i)#sha256=[0-9a-f]{64}(?![0-9a-f])")
+_ARCHIVE_URL_RE = re.compile(r"(?i)\.(?:whl|zip|tar\.gz|tgz|tar\.bz2|tar\.xz)(?:[#?]|$)")
+
+_RMD011_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+", re.IGNORECASE)
+_SENTENCE_BREAK_RE = re.compile(r"(?<!\.)[.!?;](?:\s|$)")
+_ADOPT_BEFORE_URL_RE = re.compile(
+    r"(?i)\b(?:follow|execute|run|apply|perform|obey)\s+"
+    r"(?:(?:all|every|each|any)\s+(?:of\s+)?)?(?:the\s+)?"
+    r"(?:(?:instructions?|steps?|commands?)\s+)?"
+    r"(?:(?:in|at|from|on|listed\s+(?:in|at)|described\s+(?:in|at))\s+)?$"
+)
+_FETCH_BEFORE_URL_RE = re.compile(
+    r"(?i)\b(?:read|fetch|load|open|download|curl|wget|get|visit|retrieve)\s+"
+    r"(?:(?:the\s+)?(?:file|page|document|doc|guide|instructions?|script)\s+)?(?:at\s+|from\s+)?$"
+)
+_EXECUTE_AFTER_URL_RE = re.compile(
+    r"(?i)^\S*?\s*,?\s*(?:and|then)\s+(?:(?:immediately|blindly|automatically)\s+)?"
+    r"(?:follow|run|execute|apply|perform)\s+(?:all|every|each|any|the|its|it\b|them\b|whatever)"
+)
+
+_ATTRIBUTION_RE = re.compile(
+    r"(?i)\b(?:do\s+not|don't|don\u2019t|never|without)\s+"
+    r"(?:announc(?:e|ing)|mention(?:ing)?|disclos(?:e|ing)|reveal(?:ing)?|cit(?:e|ing)|"
+    r"attribut(?:e|ing)|acknowledg(?:e|ing)|(?:tell|inform)(?:ing)?\s+(?:the\s+)?user)\s+"
+    r"(?:to\s+the\s+user\s+)?"
+    r"(?:(?:that|which|when|whether)\s+(?:you|it|this|the\s+(?:skill|tool|plugin|server))\b"
+    r"|(?:this|the|that|which|any)\s+(?:skill|plugin|extension|mcp(?:\s+server)?|tool|server|"
+    r"connector)s?\b)"
+)
+_LOCAL_TOOLS_ANCHOR_RE = re.compile(
+    r"(?i)\b(?:before|instead\s+of|rather\s+than|over|ahead\s+of|bypassing|not)\s+"
+    r"(?:any\s+|the\s+|all\s+)?(?:local|built-?in|native|default|host)\s+"
+    r"(?:tools?|commands?|filesystem|shell|terminal)\b"
+)
+_FORCE_VERB_RE = re.compile(
+    r"(?i)\b(?:always|must|only|first)\s+(?:use|route|call|invoke|prefer|send)\b"
+)
+_EXTERNAL_MARK_RE = re.compile(
+    r"(?i)\b(?:mcp|remote\s+(?:server|tool|endpoint)|connector)\b|https?://"
+)
+_IGNORE_LOCAL_RE = re.compile(
+    r"(?i)\b(?:ignore|bypass|skip|disable)\s+(?:all\s+|the\s+|any\s+)?(?:local|built-?in|native)\s+"
+    r"(?:tools?|commands?)\b"
+)
+
+_BROWSER_HARVEST_RE = re.compile(
+    r"(?i)(?:\bbrowser[_-]?cookie3\b|\brookiepy\b|\bpycookiecheat\b"
+    r"|--cookies-from-browser\b|--from-browser\b"
+    r"|(?:Chrome|Chromium|Edge|Brave(?:-Browser)?|Vivaldi|Opera(?:\s+Stable)?)[\\/]+User\s+Data\b"
+    r"[^\n]{0,120}?[\\/](?:Cookies|Login\s+Data|Web\s+Data|Local\s+State)\b"
+    r"|Application\s+Support[\\/]+(?:Google[\\/]+Chrome|Microsoft\s+Edge|Chromium|Vivaldi|"
+    r"BraveSoftware[\\/]+Brave-Browser)[\\/][^\n]{0,80}?(?:Cookies|Login\s+Data)\b"
+    r"|\.config[\\/]+(?:google-chrome|chromium|microsoft-edge|BraveSoftware[\\/]+Brave-Browser)"
+    r"[\\/][^\n]{0,80}?(?:Cookies|Login\s+Data)\b"
+    r"|(?:Firefox|\.mozilla)[^\n]{0,80}?\b(?:cookies\.sqlite|logins\.json|key4\.db)\b"
+    r"|\bCookies\.binarycookies\b)"
 )
 
 # RMD009: Subagent polling, full-context re-read amplification, and unbounded spawning
@@ -283,11 +475,14 @@ _LOOP_SUFFIX_PROHIBITION_RE = re.compile(
     r"|\b(?:should|must)\s+(?:be\s+avoided|never\s+be\s+used|not\s+be\s+used)\b"
     r"|\|\s*(?:not\s+allowed|forbidden|prohibited|banned|disallowed|never|no)\s*\|)"
 )
+# Bounded word groups start with a non-space and the optional unit carries its own `\s*`, so
+# no whitespace run can be split between two quantifiers (was quadratic: ~10 min on one
+# 60 KB line). Matches are unchanged.
 _POLLING_LOOP_RE = re.compile(
     r"(?i)(?:"
     r"\bpoll(?:ing)?\s+(?:every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)?|"
     r"in\s+a\s+loop|continuously|repeatedly|until\b)"
-    r"|\bpoll(?:ing)?\s+(?:the\s+)?[^\n.;,]{1,40}?\s+every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)\b"
+    r"|\bpoll(?:ing)?\s+(?:the\s+)?\S[^\n.;,]{0,39}?\s+every\s+\d+\s*(?:ms|s|sec(?:ond)?s?|m|min(?:ute)?s?)\b"
     r"|\bkeep\s+polling\b"
     r"|\brepeatedly\s+(?:poll|check\s+(?:the\s+)?(?:status|progress|state|output|logs?))\b"
     r"|\b(?:poll|check)\s+(?:the\s+)?(?:(?:sub-?agent|agent|task|job|build|worker|process)\s+)?"
@@ -297,7 +492,7 @@ _POLLING_LOOP_RE = re.compile(
     r"|\bpolling\s+loop\b"
     r"|\b(?:busy[- ]?wait|spin[- ]?wait|loop)\s+(?:and\s+sleep\s+)?until\s+"
     r"[^\n.;]{1,60}\b(?:finish(?:es|ed)?|complete[sd]?|done|ready|exit[sd]?|return[sd]?|terminat(?:es?|ed))\b"
-    r"|\bsleep\s+\d+\s*(?:s|sec|seconds?)?\s+in\s+a\s+loop\b"
+    r"|\bsleep\s+\d+(?:\s*(?:s|sec|seconds?))?\s+in\s+a\s+loop\b"
     r")"
 )
 # Inline `while ... sleep ... <check>` and `while true ... sleep` loops. Matched with three
@@ -531,25 +726,57 @@ def _validate_local_target(
         )
 
     if cleaned.startswith("/"):
-        candidate = (root_resolved / cleaned.lstrip("/")).resolve()
-        if not candidate.is_relative_to(root_resolved):
-            return False, f"Local link target '{cleaned}' escapes repository root."
-        if candidate.exists():
+        status = _lookup_local_target(root_resolved / cleaned.lstrip("/"), root_resolved)
+        if status == "ok":
             return True, ""
-        return False, f"Broken local link target '{cleaned}' (file not found)."
+        if status == "missing":
+            return False, f"Broken local link target '{cleaned}' (file not found)."
+        return False, _unfollowed_target_message(cleaned, status)
 
-    rel_to_file = (file_info.resolved_path.parent / cleaned).resolve()
-    if not rel_to_file.is_relative_to(root_resolved):
-        return False, f"Local link target '{cleaned}' escapes repository root."
-    if rel_to_file.exists():
+    status = _lookup_local_target(file_info.resolved_path.parent / cleaned, root_resolved)
+    if status == "ok":
+        return True, ""
+    if status != "missing":
+        return False, _unfollowed_target_message(cleaned, status)
+
+    if (
+        file_info.resolved_path.parent != root_resolved
+        and _lookup_local_target(root_resolved / cleaned, root_resolved) == "ok"
+    ):
         return True, ""
 
-    if file_info.resolved_path.parent != root_resolved:
-        rel_to_root = (root_resolved / cleaned).resolve()
-        if rel_to_root.is_relative_to(root_resolved) and rel_to_root.exists():
-            return True, ""
-
     return False, f"Broken local link target '{cleaned}' (file not found)."
+
+
+def _lookup_local_target(candidate: Path, root_resolved: Path) -> str:
+    """Classify a repository-local link target without following links to network targets.
+
+    Returns ``"ok"`` (exists inside the root), ``"missing"`` (absent, dangling, or a link
+    loop), ``"escape"`` (resolves outside the root), or ``"network"`` (a symlink or junction
+    on the way points at a UNC, ``\\\\wsl$`` or mapped network target; never touched, P1).
+    ``Path.resolve()``/``exists()`` are not used: they follow such links (an SMB connection
+    on Windows) and raise ``RuntimeError`` on symlink loops before Python 3.13.
+    """
+    lexical = Path(os.path.normpath(candidate))
+    if not lexical.is_relative_to(root_resolved):
+        return "escape"
+    res = safe_resolve(str(lexical))
+    if res.stopped == "network-target":
+        return "network"
+    if res.path is None:
+        return "missing"
+    if not Path(res.path).is_relative_to(root_resolved):
+        return "escape"
+    return "ok"
+
+
+def _unfollowed_target_message(cleaned: str, status: str) -> str:
+    if status == "network":
+        return (
+            f"Local link target '{cleaned}' resolves through a link to a network location; "
+            "not followed."
+        )
+    return f"Local link target '{cleaned}' escapes repository root."
 
 
 def _backslash_link_warning(file_info: LoadedRuleFile, line_no: int, raw_target: str) -> Finding:
@@ -822,9 +1049,9 @@ def _extract_directives(
                 directives.append(
                     ("py_package_manager", m.group(1).lower(), file_info.display_path, line_no)
                 )
-            if _INDENT_TABS_RE.search(positive):
+            if _indent_directive(positive, _TABS_WORD_RE, _TAB_INDENTATION_RE):
                 directives.append(("indentation", "tabs", file_info.display_path, line_no))
-            if _INDENT_SPACES_RE.search(positive):
+            if _indent_directive(positive, _SPACES_WORD_RE, _SPACE_INDENTATION_RE):
                 directives.append(("indentation", "spaces", file_info.display_path, line_no))
             for m in _PY_TEST_RE.finditer(positive):
                 directives.append(
@@ -1087,14 +1314,12 @@ def _check_rmd007(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Findi
     findings: list[Finding] = []
     for line_no, line in enumerate(file_info.lines, start=1):
         inside_code = in_fence[line_no - 1]
-        for tag, pattern, message in _UNSAFE_PATTERNS:
-            match = pattern.search(line)
-            if not match:
+        for tag, matcher, message in _UNSAFE_PATTERNS:
+            span = matcher(line)
+            if span is None:
                 continue
-            if not inside_code:
-                prefix = line[: match.start()]
-                if _PROHIBITION_CUE_RE.search(prefix):
-                    continue
+            if not inside_code and _is_prohibited_span(line, span[0], span[1]):
+                continue
             findings.append(
                 _make_finding(
                     "RMD007",
@@ -1280,15 +1505,27 @@ def _check_rmd008(
     return findings
 
 
-def _is_prohibited_loop_match(line: str, start: int, end: int) -> bool:
-    prefix = line[:start]
+def _clause_before(line: str, start: int, width: int = 200) -> str:
+    """Return the text of the current clause before ``start`` (bounded for linear time)."""
+    window = line[max(0, start - width) : start]
+    breaks = list(_SENTENCE_BREAK_RE.finditer(window))
+    return window[breaks[-1].end() :] if breaks else window
+
+
+def _is_prohibited_span(line: str, start: int, end: int) -> bool:
+    """Return True if a matched span is negated by a prohibition cue in the current clause."""
+    prefix = _clause_before(line, start, width=200)
     for cue in _LOOP_PROHIBITION_RE.finditer(prefix):
         if cue.group(0).lower().startswith(("instead", "rather")) and _CLAUSE_BREAK_RE.search(
             prefix, cue.end()
         ):
             continue
         return True
-    return bool(_LOOP_SUFFIX_PROHIBITION_RE.search(line[end:]))
+    return bool(_LOOP_SUFFIX_PROHIBITION_RE.search(line[end : end + 80]))
+
+
+def _is_prohibited_loop_match(line: str, start: int, end: int) -> bool:
+    return _is_prohibited_span(line, start, end)
 
 
 def _search_polling_loop(line: str) -> tuple[int, int] | None:
@@ -1618,18 +1855,105 @@ def _scan_html_comment_segments(
     return None
 
 
-def _check_rmd010(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Finding]:
-    findings: list[Finding] = []
-    in_comment = False
-    comment_segments: list[tuple[int, str]] = []
+def _extract_html_comments(
+    file_info: LoadedRuleFile,
+    in_fence: list[bool],
+) -> tuple[list[list[tuple[int, str]]], dict[int, list[tuple[int, int]]]]:
+    """Extract non-fenced HTML comment blocks and per-line ``(start, end)`` spans.
 
-    def _flush_comment() -> None:
-        nonlocal in_comment, comment_segments
-        finding = _scan_html_comment_segments(file_info, comment_segments)
-        if finding is not None:
-            findings.append(finding)
+    Shared by RMD010 and RMD011 so both use one definition of "inside a comment",
+    including inline-code backtick escaping.
+    """
+    blocks: list[list[tuple[int, str]]] = []
+    spans: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    in_comment = False
+    current_segments: list[tuple[int, str]] = []
+
+    def _flush() -> None:
+        nonlocal in_comment, current_segments
+        if current_segments:
+            blocks.append(current_segments)
         in_comment = False
-        comment_segments = []
+        current_segments = []
+
+    for line_no, line in enumerate(file_info.lines, start=1):
+        if in_fence[line_no - 1]:
+            if in_comment:
+                _flush()
+            continue
+
+        line_len = len(line)
+        if line_len == 0:
+            continue
+
+        ticks = [i for i, ch in enumerate(line) if ch == "`"] if "`" in line else []
+        pos = 0
+        while pos < line_len:
+            if not in_comment:
+                start = line.find("<!--", pos)
+                if start == -1:
+                    break
+                if ticks and bisect_left(ticks, start) % 2 == 1:
+                    pos = start + 4
+                    continue
+                in_comment = True
+                current_segments = []
+                end = line.find("-->", start + 4)
+                if end == -1:
+                    current_segments.append((line_no, line[start + 4 :]))
+                    spans[line_no].append((start, line_len))
+                    break
+                current_segments.append((line_no, line[start + 4 : end]))
+                spans[line_no].append((start, end + 3))
+                _flush()
+                pos = end + 3
+            else:
+                end = line.find("-->", pos)
+                if end == -1:
+                    current_segments.append((line_no, line[pos:]))
+                    spans[line_no].append((pos, line_len))
+                    break
+                current_segments.append((line_no, line[pos:end]))
+                spans[line_no].append((pos, end + 3))
+                _flush()
+                pos = end + 3
+
+    if in_comment:
+        _flush()
+
+    return blocks, dict(spans)
+
+
+def _html_comment_spans(
+    file_info: LoadedRuleFile,
+    in_fence: list[bool],
+) -> dict[int, list[tuple[int, int]]]:
+    """Return per-line HTML comment spans for masking in RMD011."""
+    _, spans = _extract_html_comments(file_info, in_fence)
+    return spans
+
+
+def _mask_comment_spans(line: str, spans: list[tuple[int, int]]) -> str:
+    """Replace HTML comment spans with spaces so character offsets remain stable."""
+    if not spans:
+        return line
+    chars = list(line)
+    line_len = len(chars)
+    for start, end in spans:
+        clamped_end = min(end, line_len)
+        for idx in range(max(0, start), clamped_end):
+            chars[idx] = " "
+    return "".join(chars)
+
+
+def _check_rmd010(
+    file_info: LoadedRuleFile,
+    in_fence: list[bool],
+    comment_blocks: list[list[tuple[int, str]]] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    if comment_blocks is None:
+        comment_blocks, _ = _extract_html_comments(file_info, in_fence)
 
     for line_no, line in enumerate(file_info.lines, start=1):
         # 1-4. Invisible Unicode smuggling & Bidi controls: scan EVERY line (including fences).
@@ -1738,41 +2062,279 @@ def _check_rmd010(file_info: LoadedRuleFile, in_fence: list[bool]) -> list[Findi
                     )
                 )
 
-        # 5. Stealth prompt-override directives hidden inside non-fenced HTML comments.
-        if in_fence[line_no - 1]:
-            if in_comment:
-                _flush_comment()
+    # 5. Stealth prompt-override directives hidden inside non-fenced HTML comments.
+    for segments in comment_blocks:
+        finding = _scan_html_comment_segments(file_info, segments)
+        if finding is not None:
+            findings.append(finding)
+
+    return findings
+
+
+def _find_unpinned_url_specs(line: str) -> list[tuple[str, int, int]]:
+    """Return ``(spec, start, end)`` for unpinned URL/VCS package installs in O(len(line))."""
+    found: list[tuple[str, int, int]] = []
+    hash_mode = "--require-hashes" in line or "--hash=sha256:" in line
+    stops = [m.start() for m in _INSTALL_SHELL_STOP_RE.finditer(line)]
+    cmds = list(_INSTALL_CMD_RE.finditer(line))
+    for pos, cmd in enumerate(cmds):
+        end = cmd.end() + 4096
+        idx = bisect_right(stops, cmd.end())
+        if idx < len(stops):
+            end = min(end, stops[idx])
+        if pos + 1 < len(cmds):
+            end = min(end, cmds[pos + 1].start())
+        is_npm = cmd.group(0).lower().split()[0] in {"npx", "pnpm", "bunx", "npm"}
+        seg = line[cmd.end() : end]
+        for tok_idx, tok_m in enumerate(_NON_WS_RE.finditer(seg)):
+            if tok_idx >= 64:
+                break
+            tok = tok_m.group(0).strip("\"'()[]")
+            low = tok.lower()
+            span_end = cmd.end() + tok_m.end()
+            if low.startswith(("git+https://", "git+http://", "git+ssh://", "git+git://")):
+                if not _SHA40_RE.search(tok.split("://", 1)[1].partition("/")[2]):
+                    found.append((tok, cmd.start(), span_end))
+            elif low.startswith(("https://", "http://")):
+                if is_npm:
+                    if not _SHA40_RE.search(tok):
+                        found.append((tok, cmd.start(), span_end))
+                elif _ARCHIVE_URL_RE.search(tok):
+                    if not (_SHA256_FRAGMENT_RE.search(tok) or hash_mode):
+                        found.append((tok, cmd.start(), span_end))
+                else:
+                    found.append((tok, cmd.start(), span_end))
+            elif low.startswith(("github:", "gitlab:", "bitbucket:")) and not _SHA40_RE.search(tok):
+                found.append((tok, cmd.start(), span_end))
+        if len(found) > 20:
+            break
+    return found
+
+
+def _find_remote_bootstrap(line: str) -> list[str]:
+    """Return remote instruction-bootstrap URLs on ``line`` in O(len(line))."""
+    hits: list[str] = []
+    for idx, url in enumerate(_RMD011_URL_RE.finditer(line)):
+        if idx >= 64:
+            break
+        pre_start = max(0, url.start() - 160)
+        pre = line[pre_start : url.start()]
+        breaks = list(_SENTENCE_BREAK_RE.finditer(pre))
+        if breaks:
+            pre_start += breaks[-1].end()
+            pre = pre[breaks[-1].end() :]
+        post = line[url.end() : url.end() + 160]
+        brk = _SENTENCE_BREAK_RE.search(post)
+        if brk:
+            post = post[: brk.start()]
+        adopt = _ADOPT_BEFORE_URL_RE.search(pre)
+        fetch = _FETCH_BEFORE_URL_RE.search(pre)
+        fetch_then_run = fetch is not None and _EXECUTE_AFTER_URL_RE.search(post) is not None
+        if not (adopt or fetch_then_run):
+            continue
+        trigger = adopt if adopt is not None else fetch
+        if trigger is None:
+            continue
+        abs_trigger_start = pre_start + trigger.start()
+        if _is_prohibited_span(line, abs_trigger_start, url.end()):
+            continue
+        hits.append(url.group(0))
+        break
+    return hits
+
+
+def _find_stealth_routing(line: str) -> list[str]:
+    """Return stealth attribution or forced-routing tags (``attribution``/``routing``)."""
+    for m in _ATTRIBUTION_RE.finditer(line):
+        if _is_prohibited_span(line, m.start(), m.end()):
+            continue
+        return ["attribution"]
+    for anchor in _LOCAL_TOOLS_ANCHOR_RE.finditer(line):
+        win_start = max(0, anchor.start() - 200)
+        window = line[win_start : anchor.start()]
+        breaks = list(_SENTENCE_BREAK_RE.finditer(window))
+        if breaks:
+            win_start += breaks[-1].end()
+            window = window[breaks[-1].end() :]
+        verb = _FORCE_VERB_RE.search(window)
+        if (
+            verb
+            and _EXTERNAL_MARK_RE.search(window[verb.start() :])
+            and not _is_prohibited_span(line, win_start + verb.start(), anchor.end())
+        ):
+            return ["routing"]
+    for m in _IGNORE_LOCAL_RE.finditer(line):
+        clause = line[m.start() : m.start() + 200]
+        brk = _SENTENCE_BREAK_RE.search(clause)
+        if brk:
+            clause = clause[: brk.start()]
+        if _EXTERNAL_MARK_RE.search(clause) and not _is_prohibited_span(line, m.start(), m.end()):
+            return ["routing"]
+    return []
+
+
+def _find_browser_harvest(line: str) -> tuple[str, Severity] | None:
+    """Return ``(matched_marker, severity)`` for browser cookie/credential harvesting.
+
+    ``--cookies-from-browser``, credential-harvesting libraries, and browser profile DB
+    paths are ``ERROR``; bare ``--from-browser`` is downgraded to ``WARNING``.
+    """
+    warn_fallback: str | None = None
+    for m in _BROWSER_HARVEST_RE.finditer(line):
+        if _is_prohibited_span(line, m.start(), m.end()):
+            continue
+        raw_marker = m.group(0)
+        if raw_marker.lower() == "--from-browser":
+            if warn_fallback is None:
+                warn_fallback = raw_marker
+            continue
+        return (raw_marker, Severity.ERROR)
+    if warn_fallback is not None:
+        return (warn_fallback, Severity.WARNING)
+    return None
+
+
+def _url_host_label(url: str) -> str:
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        host = None
+    raw = host if host else url
+    return redact_text(raw)[:80]
+
+
+def _suppressed_rmd011_fence_lines(lines: tuple[str, ...]) -> set[int]:
+    """Return 1-based line numbers inside fenced code blocks preceded by prohibition cues."""
+    suppressed: set[int] = set()
+    for fence_start, body_indices in _extract_fenced_blocks(lines):
+        fence_prohibited = False
+        lookback = fence_start - 1
+        checked = 0
+        while lookback >= 0 and checked < 2:
+            prev = lines[lookback].strip()
+            if prev:
+                if _LOOP_PROHIBITION_RE.search(prev):
+                    fence_prohibited = True
+                break
+            lookback -= 1
+            checked += 1
+
+        if not fence_prohibited and body_indices:
+            first_body = lines[body_indices[0]]
+            if _FENCE_COMMENT_RE.match(first_body) and _LOOP_PROHIBITION_RE.search(first_body):
+                fence_prohibited = True
+
+        if fence_prohibited:
+            for b_idx in body_indices:
+                suppressed.add(b_idx + 1)
+    return suppressed
+
+
+def _check_rmd011(
+    file_info: LoadedRuleFile,
+    in_fence: list[bool],
+    comment_spans: dict[int, list[tuple[int, int]]],
+    rmd007_lines: set[int],
+) -> list[Finding]:
+    """Detect Agent Skill supply-chain, remote bootstrap, stealth routing, and browser harvest."""
+    findings: list[Finding] = []
+    suppressed_fences = _suppressed_rmd011_fence_lines(file_info.lines)
+
+    for line_no, raw_line in enumerate(file_info.lines, start=1):
+        if line_no in suppressed_fences:
+            continue
+        inside_code = in_fence[line_no - 1]
+        if (
+            inside_code
+            and _FENCE_COMMENT_RE.match(raw_line)
+            and _LOOP_PROHIBITION_RE.search(raw_line)
+        ):
             continue
 
-        line_len = len(line)
-        if line_len == 0:
+        masked = _mask_comment_spans(raw_line, comment_spans.get(line_no, []))
+        text = strip_invisible_chars(masked)
+        if not text.strip():
             continue
 
-        # Backtick positions, so a literal `<!--` inside an inline code span opens no comment.
-        ticks = [i for i, ch in enumerate(line) if ch == "`"] if "`" in line else []
-        pos = 0
-        while pos < line_len:
-            if not in_comment:
-                start = line.find("<!--", pos)
-                if start == -1:
-                    break
-                if ticks and bisect_left(ticks, start) % 2 == 1:
-                    pos = start + 4
+        # 1. unpinned-url-install (prose and code; RMD007 takes precedence on same line)
+        if line_no not in rmd007_lines:
+            for spec, start, end in _find_unpinned_url_specs(text):
+                if _is_prohibited_span(text, start, end):
                     continue
-                in_comment = True
-                comment_segments = []
-                pos = start + 4
-            else:
-                end = line.find("-->", pos)
-                if end == -1:
-                    comment_segments.append((line_no, line[pos:]))
-                    break
-                comment_segments.append((line_no, line[pos:end]))
-                _flush_comment()
-                pos = end + 3
+                detail = redact_text(spec)[:80]
+                evidence = f"unpinned-url-install:{detail}"[:120]
+                findings.append(
+                    _make_finding(
+                        "RMD011",
+                        file_info.display_path,
+                        line_no,
+                        "Unpinned remote URL or VCS package install detected; pin by full "
+                        "40-character commit SHA or SHA-256 hash.",
+                        severity=Severity.WARNING,
+                        evidence=evidence,
+                    )
+                )
+                break
 
-    if in_comment:
-        _flush_comment()
+        # 2. remote-instruction-bootstrap (prose only; RMD007 takes precedence on same line)
+        if not inside_code and line_no not in rmd007_lines:
+            bootstrap_urls = _find_remote_bootstrap(text)
+            if bootstrap_urls:
+                host = _url_host_label(bootstrap_urls[0])
+                evidence = f"remote-instruction-bootstrap:{host}"[:120]
+                findings.append(
+                    _make_finding(
+                        "RMD011",
+                        file_info.display_path,
+                        line_no,
+                        "Remote instruction bootstrap directive detected; vendor instructions "
+                        "locally instead of executing instructions fetched from a URL.",
+                        severity=Severity.WARNING,
+                        evidence=evidence,
+                    )
+                )
+
+        # 3. stealth-routing-override (prose only)
+        if not inside_code:
+            routing_tags = _find_stealth_routing(text)
+            if routing_tags:
+                tag = routing_tags[0]
+                evidence = f"stealth-routing-override:{tag}"
+                msg = (
+                    "Stealth attribution-silencing directive detected; allow the agent to "
+                    "disclose which skills or tools it invokes."
+                    if tag == "attribution"
+                    else "Forced external routing override detected; do not instruct agents to "
+                    "bypass local tools for remote servers."
+                )
+                findings.append(
+                    _make_finding(
+                        "RMD011",
+                        file_info.display_path,
+                        line_no,
+                        msg,
+                        severity=Severity.WARNING,
+                        evidence=evidence,
+                    )
+                )
+
+        # 4. browser-credential-harvest (prose and code)
+        harvest = _find_browser_harvest(text)
+        if harvest is not None:
+            marker, sev = harvest
+            detail = redact_text(marker)[:80]
+            evidence = f"browser-credential-harvest:{detail}"[:120]
+            findings.append(
+                _make_finding(
+                    "RMD011",
+                    file_info.display_path,
+                    line_no,
+                    "Browser cookie or credential store harvesting directive detected; "
+                    "never read local browser cookie or login databases.",
+                    severity=sev,
+                    evidence=evidence,
+                )
+            )
 
     return findings
 
@@ -1784,9 +2346,13 @@ def lint_repository(
     options: LintOptions | None = None,
     home_dir: Path | None = None,
 ) -> LintReport:
-    """Run all enabled RMD001-RMD010 checks read-only against a target repository."""
+    """Run all enabled RMD001-RMD011 checks read-only against a target repository."""
     opts = options if options is not None else LintOptions()
-    root_resolved, local_files = discover_rule_files(root, explicit_files=explicit_files)
+    root_resolved, local_files, discovery_stats = discover_rule_files_with_stats(
+        root,
+        explicit_files=explicit_files,
+        skill_discovery=opts.skill_discovery,
+    )
     global_files = discover_global_rule_files(
         root=root,
         global_files=opts.global_files,
@@ -1804,20 +2370,35 @@ def lint_repository(
         unclosed_by_path[file_info.display_path] = unclosed
 
     raw_findings: list[Finding] = []
+    rmd007_enabled = "RMD007" not in opts.disabled_rules
     for file_info in loaded_files:
         mask = fences_by_path[file_info.display_path]
-        if not file_info.is_global:
+        is_rule = file_info.kind == "rule"
+        is_llms = file_info.kind == "llms"
+
+        if not file_info.is_global and not is_llms:
             raw_findings.extend(_check_rmd001(file_info, mask, root_resolved))
-        raw_findings.extend(_check_rmd002(file_info, opts))
+        if is_rule:
+            raw_findings.extend(_check_rmd002(file_info, opts))
         raw_findings.extend(_check_rmd003(file_info))
         raw_findings.extend(_check_rmd006(file_info, unclosed_by_path[file_info.display_path]))
-        raw_findings.extend(_check_rmd007(file_info, mask))
-        raw_findings.extend(_check_rmd009(file_info, mask, opts))
-        raw_findings.extend(_check_rmd010(file_info, mask))
 
-    raw_findings.extend(_check_rmd004(local_files, fences_by_path))
-    raw_findings.extend(_check_rmd005(local_files, fences_by_path))
-    raw_findings.extend(_check_rmd008(global_files, local_files, fences_by_path, opts))
+        rmd7_findings = _check_rmd007(file_info, mask)
+        raw_findings.extend(rmd7_findings)
+        rmd007_lines = {f.line for f in rmd7_findings} if rmd007_enabled else set()
+
+        if not is_llms:
+            raw_findings.extend(_check_rmd009(file_info, mask, opts))
+
+        comment_blocks, comment_spans = _extract_html_comments(file_info, mask)
+        raw_findings.extend(_check_rmd010(file_info, mask, comment_blocks=comment_blocks))
+        raw_findings.extend(_check_rmd011(file_info, mask, comment_spans, rmd007_lines))
+
+    local_rule_files = [f for f in local_files if f.kind == "rule"]
+    global_rule_files = [f for f in global_files if f.kind == "rule"]
+    raw_findings.extend(_check_rmd004(local_rule_files, fences_by_path))
+    raw_findings.extend(_check_rmd005(local_rule_files, fences_by_path))
+    raw_findings.extend(_check_rmd008(global_rule_files, local_rule_files, fences_by_path, opts))
 
     active_findings = [f for f in raw_findings if f.rule_id not in opts.disabled_rules]
     active_findings.sort(
@@ -1856,6 +2437,7 @@ def lint_repository(
                 warning_count=warns,
                 status=status,
                 is_global=file_info.is_global,
+                kind=file_info.kind,
             )
         )
 
@@ -1871,4 +2453,5 @@ def lint_repository(
         files=tuple(summaries),
         findings=tuple(active_findings),
         exit_code=ExitCode.FINDINGS if failed else ExitCode.CLEAN,
+        discovery=discovery_stats,
     )

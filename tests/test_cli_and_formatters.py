@@ -37,13 +37,14 @@ def test_cli_version_and_rules(capsys: pytest.CaptureFixture[str]) -> None:
         "RMD008",
         "RMD009",
         "RMD010",
+        "RMD011",
     ):
         assert rid in rules_table
 
     assert main(["rules", "--format", "json"]) == 0
     rules_data = json.loads(capsys.readouterr().out)
     assert rules_data["schema_version"] == "1.0"
-    assert len(rules_data["rules"]) == 10
+    assert len(rules_data["rules"]) == 11
 
 
 def test_cli_clean_example_all_formats(capsys: pytest.CaptureFixture[str]) -> None:
@@ -93,7 +94,7 @@ def test_cli_broken_example_all_formats_and_redaction(capsys: pytest.CaptureFixt
     assert "devuser" not in raw_sarif
     sarif = json.loads(raw_sarif)
     assert sarif["version"] == "2.1.0"
-    assert len(sarif["runs"][0]["tool"]["driver"]["rules"]) == 10
+    assert len(sarif["runs"][0]["tool"]["driver"]["rules"]) == 11
     assert len(sarif["runs"][0]["results"]) >= 6
 
 

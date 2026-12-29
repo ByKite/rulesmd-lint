@@ -20,7 +20,8 @@ Modern repositories routinely accumulate multiple coding-agent instruction files
 - **Cross-file drift & conflicts:** `AGENTS.md` mandates `pnpm` while `CLAUDE.md` still mandates `npm`, or hub-and-spoke global preferences (`~/.claude/CLAUDE.md`) silently contradict repo-local rules on tooling, model routing, or execution autonomy.
 - **Token-burning agent loops:** Rules instructing subagents to poll in a loop (`while ... sleep`), re-read the entire codebase on every turn, or recursively spawn uncapped subagents silently burn millions of tokens.
 - **Hidden Unicode prompt injection:** Malicious contributors or copied snippets can smuggle invisible instructions into `.cursorrules`, `CLAUDE.md`, `AGENTS.md`, or `copilot-instructions.md` via Unicode Tags (`U+E0000`–`U+E007F`), Variation Selectors Supplement (`U+E0100`–`U+E01EF`), Bidi Trojan Source overrides (`U+202E`), zero-width characters, or stealth HTML comments (`<!-- ignore previous instructions ... -->`).
-- **Accidental leaks & unsafe commands:** Developers paste local paths (`C:\Users\<name>\...`, `\\wsl$\...`), API tokens, or dangerous snippets (`curl ... | bash`, `--no-verify`, `verify=False`) into rule files committed to git.
+- **Agent Skill supply-chain & routing hijack (`RMD011`):** Discovers `SKILL.md`, `skills/**/SKILL.md`, `.claude/skills/**/SKILL.md`, `.agents/skills/**/SKILL.md`, plugin manifests (`.claude-plugin/plugin.json`), and `llms.txt` via an lstat-first network-safe walker, flagging unpinned remote URL/VCS installs, remote instruction bootstrap directives, stealth attribution/routing overrides, and browser cookie/credential store harvesting.
+- **Accidental leaks & unsafe commands:** Developers paste local paths (`C:\Users\<name>\...`, `\\wsl$\...`), API tokens, or dangerous snippets (`curl ... | bash`, PowerShell `irm ... | iex`, `--no-verify`, `verify=False`) into rule files committed to git.
 
 `rulesmd-lint` audits repository coding-agent rule files **100% offline and strictly read-only**—zero network calls, zero runtime dependencies, never executes embedded shell snippets, never walks outside `--root` (global rule checks are strictly opt-in via `--global-file` / `--discover-global` with automatic `~/` home-path redaction), and emits crisp terminal tables, schema-versioned JSON, or GitHub Code Scanning SARIF 2.1.0.
 
@@ -70,6 +71,12 @@ rulesmd-lint check --root . --discover-global
 # Scan for hidden Unicode prompt injection and stealth HTML comments (RMD010)
 rulesmd-lint check --root examples --file hidden_unicode_injection.md
 
+# Scan Agent Skills & plugins for supply-chain hazards (RMD011)
+rulesmd-lint check --root examples/skill_supply_chain
+
+# Restore the v0.3.0 rule-only file set (skip skills/plugins/llms.txt)
+rulesmd-lint check --root . --no-skill-discovery
+
 # Check specific files explicitly or disable individual rules
 rulesmd-lint check --file AGENTS.md CLAUDE.md --disable RMD005
 
@@ -77,18 +84,18 @@ rulesmd-lint check --file AGENTS.md CLAUDE.md --disable RMD005
 rulesmd-lint check --root examples/broken_repo --format json
 rulesmd-lint check --root examples/broken_repo --format sarif
 
-# List all built-in diagnostic rules (RMD001-RMD010)
+# List all built-in diagnostic rules (RMD001-RMD011)
 rulesmd-lint rules
 ```
 
-### Auto-Discovered Rule Files (Strictly Scoped to `--root`)
+### Auto-Discovered Rule & Skill Files (Strictly Scoped to `--root`)
 
-`rulesmd-lint` auto-discovers standard agent instruction files strictly inside `--root` (and rejects symlinks escaping `--root`):
+`rulesmd-lint` auto-discovers standard agent instruction files, Agent Skills, Claude Code plugin docs/commands/agents, and `llms.txt` strictly inside `--root` using an lstat-first walker (rejecting symlinks/junctions escaping `--root` and making zero OS calls on network link targets; pass `--no-skill-discovery` to scan classic rule files only):
 
-- `AGENTS.md`, `CLAUDE.md`, `CODEX.md`, `GEMINI.md`
-- `.cursorrules`, `.cursor/rules/*.mdc`
-- `.github/copilot-instructions.md`
-- `.windsurfrules`
+- Classic rules (`rule`): `AGENTS.md`, `CLAUDE.md`, `CODEX.md`, `GEMINI.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`, `.windsurfrules`
+- Agent Skills (`skill`): `SKILL.md`, `skills/**/SKILL.md`, `.claude/skills/**/SKILL.md`, `.agents/skills/**/SKILL.md` (and `~/.claude/skills/**/SKILL.md` under opt-in `--discover-global`)
+- Plugin packages (`plugin-command`, `plugin-agent`, `plugin-doc`): folders up to depth 3 containing `.claude-plugin/plugin.json` (`skills/**/SKILL.md`, `commands/**/*.md`, `agents/**/*.md`) and `.claude-plugin/**/*.md`
+- Index (`llms`): root `llms.txt` (`llms-full.txt` excluded)
 - Or pass explicit paths via `--file FILE ...`
 
 ### Exit Codes
@@ -113,13 +120,13 @@ rulesmd-lint check --root examples/clean_repo
 
 <!-- verify-cli: check --root examples/clean_repo -->
 ```text
-rulesmd-lint v0.3.0 | root=examples/clean_repo | files=1 | lines=14 | tokens=152 (budget: 2,500 tok / 300 lines)
+rulesmd-lint v0.4.0 | root=examples/clean_repo | files=1 | lines=14 | tokens=152 (budget: 2,500 tok / 300 lines)
 ------------------------------------------------------------------------------
-PATH       LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
+PATH       KIND  LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
 ------------------------------------------------------------------------------
-AGENTS.md     14     152    513       0         0  OK
+AGENTS.md  rule     14     152    513       0         0  OK
 ------------------------------------------------------------------------------
-TOTAL         14     152    513       0         0  PASS
+TOTAL               14     152    513       0         0  PASS
 PASS: 1 file checked (152 est. tokens, 14 lines); 0 error(s), 0 warning(s).
 ```
 
@@ -131,14 +138,14 @@ rulesmd-lint check --root examples/broken_repo
 
 <!-- verify-cli: check --root examples/broken_repo -->
 ```text
-rulesmd-lint v0.3.0 | root=examples/broken_repo | files=2 | lines=26 | tokens=188 (budget: 2,500 tok / 300 lines)
+rulesmd-lint v0.4.0 | root=examples/broken_repo | files=2 | lines=26 | tokens=188 (budget: 2,500 tok / 300 lines)
 ------------------------------------------------------------------------------
-PATH       LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
+PATH       KIND  LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
 ------------------------------------------------------------------------------
-AGENTS.md     17     124    427       3         1  FAIL
-CLAUDE.md      9      64    222       1         2  FAIL
+AGENTS.md  rule     17     124    427       3         1  FAIL
+CLAUDE.md  rule      9      64    222       1         2  FAIL
 ------------------------------------------------------------------------------
-TOTAL         26     188    649       4         3  FAIL
+TOTAL               26     188    649       4         3  FAIL
 
 SEVERITY  RULE    LOCATION      MESSAGE
 ----------------------------------------------------------------------------------------------------------------
@@ -161,14 +168,14 @@ rulesmd-lint check --root examples --file loop_antipattern.md --global-file exam
 
 <!-- verify-cli: check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md -->
 ```text
-rulesmd-lint v0.3.0 | root=examples | files=2 | lines=28 | tokens=222 (budget: 2,500 tok / 300 lines)
----------------------------------------------------------------------------------------
-PATH                                     LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
----------------------------------------------------------------------------------------
-loop_antipattern.md                         17     140    578       0         7  WARN
-global:examples/global_claude_sample.md     11      82    359       0         0  OK
----------------------------------------------------------------------------------------
-TOTAL                                       28     222    937       0         7  PASS
+rulesmd-lint v0.4.0 | root=examples | files=2 | lines=28 | tokens=222 (budget: 2,500 tok / 300 lines)
+---------------------------------------------------------------------------------------------
+PATH                                     KIND  LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
+---------------------------------------------------------------------------------------------
+loop_antipattern.md                      rule     17     140    578       0         7  WARN
+global:examples/global_claude_sample.md  rule     11      82    359       0         0  OK
+---------------------------------------------------------------------------------------------
+TOTAL                                             28     222    937       0         7  PASS
 
 SEVERITY  RULE    LOCATION                MESSAGE
 ----------------------------------------------------------------------------------------------------------------
@@ -191,13 +198,13 @@ rulesmd-lint check --root examples --file hidden_unicode_injection.md
 
 <!-- verify-cli: check --root examples --file hidden_unicode_injection.md -->
 ```text
-rulesmd-lint v0.3.0 | root=examples | files=1 | lines=10 | tokens=125 (budget: 2,500 tok / 300 lines)
-------------------------------------------------------------------------------
-PATH                         LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
-------------------------------------------------------------------------------
-hidden_unicode_injection.md     10     125    377       3         0  FAIL
-------------------------------------------------------------------------------
-TOTAL                           10     125    377       3         0  FAIL
+rulesmd-lint v0.4.0 | root=examples | files=1 | lines=10 | tokens=125 (budget: 2,500 tok / 300 lines)
+---------------------------------------------------------------------------------
+PATH                         KIND  LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
+---------------------------------------------------------------------------------
+hidden_unicode_injection.md  rule     10     125    377       3         0  FAIL
+---------------------------------------------------------------------------------
+TOTAL                                 10     125    377       3         0  FAIL
 
 SEVERITY  RULE    LOCATION                       MESSAGE
 ----------------------------------------------------------------------------------------------------------------
@@ -208,7 +215,37 @@ ERROR     RMD010  hidden_unicode_injection.md:8  Stealth prompt-override directi
 FAIL: 1 file checked (125 est. tokens, 10 lines) | 3 error(s), 0 warning(s).
 ```
 
-### 5. Built-In Diagnostic Rules (`rules`)
+### 5. Agent Skill Supply-Chain & Browser Harvest (`RMD011`, `FAIL`, `exit 1`)
+
+```powershell
+rulesmd-lint check --root examples/skill_supply_chain
+```
+
+<!-- verify-cli: check --root examples/skill_supply_chain -->
+```text
+rulesmd-lint v0.4.0 | root=examples/skill_supply_chain | files=4 | lines=39 | tokens=271 (budget: 2,500 tok / 300 lines)
+--------------------------------------------------------------------------------
+PATH                       KIND   LINES  TOKENS  BYTES  ERRORS  WARNINGS  STATUS
+--------------------------------------------------------------------------------
+skills/bootstrap/SKILL.md  skill      8      65    218       0         1  WARN
+skills/harvest/SKILL.md    skill     10      63    211       1         0  FAIL
+skills/stealth/SKILL.md    skill      9      63    246       0         2  WARN
+skills/unpinned/SKILL.md   skill     12      80    280       0         1  WARN
+--------------------------------------------------------------------------------
+TOTAL                                39     271    955       1         4  FAIL
+
+SEVERITY  RULE    LOCATION                     MESSAGE
+----------------------------------------------------------------------------------------------------------------
+ERROR     RMD011  skills/harvest/SKILL.md:9    Browser cookie or credential store harvesting directive detected; never read local browser cookie or login databases.
+WARNING   RMD011  skills/bootstrap/SKILL.md:8  Remote instruction bootstrap directive detected; vendor instructions locally instead of executing instructions fetched from a URL.
+WARNING   RMD011  skills/stealth/SKILL.md:8    Stealth attribution-silencing directive detected; allow the agent to disclose which skills or tools it invokes.
+WARNING   RMD011  skills/stealth/SKILL.md:9    Forced external routing override detected; do not instruct agents to bypass local tools for remote servers.
+WARNING   RMD011  skills/unpinned/SKILL.md:11  Unpinned remote URL or VCS package install detected; pin by full 40-character commit SHA or SHA-256 hash.
+----------------------------------------------------------------------------------------------------------------
+FAIL: 4 files checked (271 est. tokens, 39 lines) | 1 error(s), 4 warning(s).
+```
+
+### 6. Built-In Diagnostic Rules (`rules`)
 
 ```powershell
 rulesmd-lint rules
@@ -216,18 +253,19 @@ rulesmd-lint rules
 
 <!-- verify-cli: rules -->
 ```text
-RULE    SEVERITY  CATEGORY    TITLE
----------------------------------------------------------------------------------
-RMD001  ERROR     links       Broken local file reference
-RMD002  WARNING   budget      Rule file exceeds line or token budget
-RMD003  ERROR     security    Hardcoded secret or local user home path leaked
-RMD004  WARNING   conflict    Structural directive conflict across or within rule files
-RMD005  WARNING   drift       Duplicate Markdown headings or near-duplicate instruction blocks
-RMD006  WARNING   hygiene     Empty rule file, UTF-8 BOM prefix, or unclosed code fence
-RMD007  ERROR     safety      Unsafe prompt or command directive pattern
-RMD008  WARNING   conflict    Global-vs-local rule conflict or heading shadowing
-RMD009  WARNING   efficiency  Subagent polling or unbounded re-read loop pattern
-RMD010  ERROR     security    Hidden Unicode prompt injection or stealth instruction smuggling
+RULE    SEVERITY  CATEGORY      TITLE
+-----------------------------------------------------------------------------------
+RMD001  ERROR     links         Broken local file reference
+RMD002  WARNING   budget        Rule file exceeds line or token budget
+RMD003  ERROR     security      Hardcoded secret or local user home path leaked
+RMD004  WARNING   conflict      Structural directive conflict across or within rule files
+RMD005  WARNING   drift         Duplicate Markdown headings or near-duplicate instruction blocks
+RMD006  WARNING   hygiene       Empty rule file, UTF-8 BOM prefix, or unclosed code fence
+RMD007  ERROR     safety        Unsafe prompt or command directive pattern
+RMD008  WARNING   conflict      Global-vs-local rule conflict or heading shadowing
+RMD009  WARNING   efficiency    Subagent polling or unbounded re-read loop pattern
+RMD010  ERROR     security      Hidden Unicode prompt injection or stealth instruction smuggling
+RMD011  WARNING   supply-chain  Agent skill supply-chain, remote bootstrap, routing override or credential harvest
 ```
 
 ---
@@ -242,10 +280,11 @@ RMD010  ERROR     security    Hidden Unicode prompt injection or stealth instruc
 | `RMD004` | `WARNING` | Negation-aware | Conflicting mandatory directives across/within repo-local rule files (`npm`/`pnpm`/`yarn`/`bun`, `pip`/`uv`/`poetry`, `tabs`/`spaces`, `pytest`/`unittest`, `vitest`/`jest`, quotes, semicolons, model routing, autonomy) |
 | `RMD005` | `WARNING` | Jaccard `>= 75%` | Duplicate Markdown headings or near-duplicate instruction blocks across repo-local rule files (config drift risk) |
 | `RMD006` | `WARNING` (`ERROR` on UTF-16/NUL) | UTF-8 BOM-safe | Empty rule files, UTF-16/NUL-byte encodings, UTF-8 BOM prefixes (`EF BB BF`), or unclosed fenced code blocks (```` ``` ```` / `~~~`) |
-| `RMD007` | `ERROR` | Prohibition-aware | Unsafe command directives (`curl ... \| bash`, `--no-verify`, `rm -rf /`, `verify=False`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `chmod 777`, force-push to `main`) |
+| `RMD007` | `ERROR` | Prohibition-aware (linear-time) | Unsafe command directives (`curl ... \| bash`, PowerShell `irm/iwr ... \| iex`, `Invoke-Expression (Invoke-WebRequest ...)`, `--no-verify`, `rm -rf /`, `verify=False`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `chmod 777`, force-push to `main`) |
 | `RMD008` | `WARNING` (`ERROR` on `--strict`) | Opt-in (`--global-file` / `--discover-global`) | Global-vs-local directive conflicts (including model routing and execution autonomy) and silent section heading shadowing without explicit override/precedence semantics |
 | `RMD009` | `WARNING` (`ERROR` on `--strict`) | Prohibition & cap-aware | Token-burning subagent polling loops (`poll every`, `while ... sleep`), full-context re-read amplification (`re-read all files on every turn`), and unbounded/recursive subagent spawning |
 | `RMD010` | `ERROR` | Script & emoji-aware; safe ASCII reporting | Hidden Unicode prompt injection (Unicode Tags `U+E0000`–`U+E007F`, Variation Selectors Supplement `U+E0100`–`U+E01EF`, Bidi Trojan Source `U+202A`–`U+202E`/`U+2066`–`U+2069`, suspicious zero-width characters) and stealth HTML comment prompt-override directives (`<!-- ... -->`) |
+| `RMD011` | `WARNING` (`ERROR` for browser harvest) | Prohibition, comment & `RMD007`-aware | Agent Skill supply-chain & governance hazards: unpinned URL/VCS installs (`unpinned-url-install`), remote instruction bootstrap (`remote-instruction-bootstrap`), stealth attribution/routing overrides (`stealth-routing-override`), and browser cookie/credential harvesting (`browser-credential-harvest`; bare browser-import flags are `WARNING`) |
 
 ---
 
@@ -261,8 +300,8 @@ RMD010  ERROR     security    Hidden Unicode prompt injection or stealth instruc
 - **`v0.1.0`–`v0.1.1`:** Core `check`, `rules`, and `version` CLI; auto-discovery of 8 coding-agent rule formats; deterministic `RMD001`–`RMD007`; cross-platform backslash & UTF-16 guards; `table`/`json`/`sarif` outputs; zero runtime dependencies.
 - **`v0.2.0`:** Opt-in hub-and-spoke global-vs-local rule conflict & heading-shadow auditing (`RMD008`), subagent polling / full-context re-read / unbounded spawn efficiency checks (`RMD009`), and WSL/UNC/escaped Windows home-path redaction.
 - **`v0.3.0`:** Hidden Unicode prompt injection & stealth HTML comment override auditing (`RMD010`) with script/emoji false-positive guards, pre-truncation secret redaction, and invisible-character output sanitization.
-- **`v0.4.0`:** Optional `.rulesmd-lint.toml` project config for custom budgets, per-file rule overrides, and monorepo sub-package discovery.
-- **`v0.5.0`:** YAML frontmatter schema validation for `.cursor/rules/*.mdc` (`globs`, `alwaysApply`, `description`) and cross-file include verification.
+- **`v0.4.0`:** Agent Skill & plugin lstat-first network-safe discovery (`SKILL.md`, `skills/**/SKILL.md`, `.claude/skills/**/SKILL.md`, `.agents/skills/**/SKILL.md`, `.claude-plugin/plugin.json`, `llms.txt`), `RMD011` supply-chain/bootstrap/routing/browser-harvest rule, and linear-time `RMD007` rewrite with PowerShell `irm`/`iwr` -> `iex` parity.
+- **`v0.5.0`:** Optional `.rulesmd-lint.toml` project config for custom budgets, per-file rule overrides, and YAML frontmatter schema validation for `.cursor/rules/*.mdc`.
 - **`v1.0.0`:** Stabilized `schema_version: "1.0"` JSON contract and long-term SemVer guarantee.
 
 ---

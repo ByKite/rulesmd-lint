@@ -5,6 +5,28 @@ All notable changes to **rulesmd-lint** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **`RMD011` (`supply-chain`):** Detects Agent Skill supply-chain and governance hazards while respecting prohibition cues, HTML comment masking (`RMD010` boundary), and `RMD007` precedence:
+  - `unpinned-url-install` (`WARNING`): unpinned remote URL/VCS installs via `pip`, `uv`, `uvx --from`, `pipx`, `npx`, `pnpm dlx`, `bunx`, or `npm` lacking a full 40-char commit SHA or SHA-256 hash.
+  - `remote-instruction-bootstrap` (`WARNING`): prose directives instructing agents to fetch a remote URL and execute its commands or steps.
+  - `stealth-routing-override` (`WARNING`): attribution-silencing rules and forced external MCP routing overrides ahead of local tools.
+  - `browser-credential-harvest` (`ERROR`; bare `--from-browser` is `WARNING`): browser cookie/credential libraries (`browser_cookie3`, `rookiepy`, `pycookiecheat`), `--cookies-from-browser`, and Chrome/Edge/Brave/Vivaldi/Opera/Firefox/Safari credential store paths.
+- **Expanded lstat-first discovery (`--no-skill-discovery` to opt out):** Discovers `SKILL.md`, `skills/**/SKILL.md`, `.claude/skills/**/SKILL.md`, `.agents/skills/**/SKILL.md`, plugin roots (`.claude-plugin/plugin.json` up to depth 3 -> `skills/`, `commands/`, `agents/`), `.claude-plugin/**/*.md`, and root `llms.txt` (`llms-full.txt` excluded), plus `~/.claude/skills/**/SKILL.md` under opt-in `--discover-global`.
+- **Network-safe path walking & resolution (`_paths.py`):** Zero OS calls on UNC/`\\wsl$`/`//host/share` targets or mapped Windows network drives (`GetDriveTypeW == 4`), symlink/junction escape guards, and OneDrive reparse-point safety.
+- **Additive reporting:** `files[].kind`, `options.skill_discovery`, top-level `discovery` counters in JSON, `KIND` column in ASCII tables, and `properties.category` in SARIF for `RMD011`.
+- Synthetic example repo (`examples/skill_supply_chain/`) covering all four `RMD011` categories.
+
+### Changed
+- **`RMD007` linear-time rewrite & PowerShell parity:** Replaced quadratic regex shapes (`remote-shell-pipe`, `force-push-main`, `tls-disabled`) with linear segment scans (`<15 ms` on 60 KB adversarial lines), added PowerShell `irm`/`iwr` -> `iex`/`Invoke-Expression` and call-form parity, and aligned `RMD007` prose suppression with the shared prohibition helper.
+- **Upgrade notes:** Repositories containing only `SKILL.md` or `llms.txt` now audit cleanly instead of exiting `2` ("No coding-agent rule files found"). Pass `--no-skill-discovery` to restore the `v0.3.0` file set.
+
+### Fixed (pre-release audit)
+- `_paths._get_drive_type()` now uses a cross-platform `if sys.platform == "win32": ... else: return 0` guard so `mypy --strict` passes on Windows, Linux, and macOS alike.
+- `RMD001` local link validation now checks paths lexically and via `safe_resolve()` so symlinks/junctions pointing to network targets are reported without following them, and symlink loops report a broken link instead of crashing on Python 3.10–3.12.
+- Eliminated quadratic backtracking in `RMD007` pipe-to-`iex` matching, `RMD004`/`RMD008` directive/indent checks, and `RMD009` polling checks so every rule remains linear-time on 60 KB adversarial lines.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

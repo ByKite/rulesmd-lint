@@ -1,4 +1,4 @@
-"""Built-in diagnostic rule registry (RMD001-RMD010)."""
+"""Built-in diagnostic rule registry (RMD001-RMD011)."""
 
 from __future__ import annotations
 
@@ -159,6 +159,23 @@ RULES: tuple[RuleSpec, ...] = (
             "directives; keep all agent instructions visible in plain UTF-8 text."
         ),
         help_uri=f"{_DOCS_BASE}#rmd010",
+    ),
+    RuleSpec(
+        rule_id="RMD011",
+        title="Agent skill supply-chain, remote bootstrap, routing override or credential harvest",
+        default_severity=Severity.WARNING,
+        category="supply-chain",
+        summary=(
+            "Rule or skill file contains unpinned remote URL/VCS package installs, remote "
+            "instruction bootstrap directives, stealth attribution or routing overrides, or "
+            "browser cookie and credential store harvesting instructions."
+        ),
+        remediation=(
+            "Pin URL/VCS installs by full 40-character commit SHA or SHA-256 hash, vendor "
+            "remote instructions locally, remove stealth or forced-routing directives, and "
+            "never read browser cookie or credential stores."
+        ),
+        help_uri=f"{_DOCS_BASE}#rmd011",
     ),
 )
 

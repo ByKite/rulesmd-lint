@@ -87,10 +87,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Opt-in read-only discovery of standard user-home global rule files "
-            "(~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md, ~/.cursorrules, "
-            "~/.cursor/rules); "
+            "Opt-in read-only discovery of standard user-home global rule and skill files "
+            "(~/.claude/CLAUDE.md, ~/.claude/skills/**/SKILL.md, ~/.codex/AGENTS.md, "
+            "~/.gemini/GEMINI.md, ~/.cursorrules, ~/.cursor/rules); "
             "disabled by default."
+        ),
+    )
+    check_p.add_argument(
+        "--no-skill-discovery",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable v0.4.0 Agent Skill, plugin, and llms.txt discovery and scan only "
+            "classic rule files (v0.3.0 file set)."
         ),
     )
     check_p.add_argument(
@@ -117,8 +126,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         help=(
-            "Promote budget, global-conflict, and loop warnings (RMD002, RMD008, RMD009) "
-            "to errors and exit 1 on any warning."
+            "Promote budget, global-conflict, loop, and supply-chain warnings "
+            "(RMD002, RMD008, RMD009, RMD011) to errors and exit 1 on any warning."
         ),
     )
     check_p.add_argument(
@@ -133,7 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
     # rules subcommand
     rules_p = subparsers.add_parser(
         "rules",
-        help="List all built-in diagnostic rules (RMD001-RMD010).",
+        help="List all built-in diagnostic rules (RMD001-RMD011).",
     )
     rules_p.add_argument(
         "--format",
@@ -176,6 +185,7 @@ def _parse_options(args: argparse.Namespace) -> LintOptions:
         disabled_rules=frozenset(disabled),
         global_files=flat_global_files,
         discover_global=bool(args.discover_global),
+        skill_discovery=not bool(args.no_skill_discovery),
     )
 
 

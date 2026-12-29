@@ -30,6 +30,7 @@ def render_table(report: LintReport) -> str:
     ]
 
     path_w = max(len("PATH"), len("TOTAL"), *(len(f.path) for f in report.files))
+    kind_w = max(len("KIND"), *(len(f.kind) for f in report.files))
     lin_w = max(len("LINES"), len(f"{report.total_lines:,}"))
     tok_w = max(len("TOKENS"), len(f"{report.total_tokens:,}"))
     byt_w = max(len("BYTES"), len(f"{report.total_bytes:,}"))
@@ -37,7 +38,7 @@ def render_table(report: LintReport) -> str:
     wrn_w = max(len("WARNINGS"), len(str(report.warning_count)))
 
     header = (
-        f"{'PATH':<{path_w}}  {'LINES':>{lin_w}}  {'TOKENS':>{tok_w}}  "
+        f"{'PATH':<{path_w}}  {'KIND':<{kind_w}}  {'LINES':>{lin_w}}  {'TOKENS':>{tok_w}}  "
         f"{'BYTES':>{byt_w}}  {'ERRORS':>{err_w}}  {'WARNINGS':>{wrn_w}}  STATUS"
     )
     sep = "-" * max(len(header), 78)
@@ -47,16 +48,16 @@ def render_table(report: LintReport) -> str:
 
     for f in report.files:
         lines.append(
-            f"{f.path:<{path_w}}  {f.line_count:>{lin_w},}  {f.estimated_tokens:>{tok_w},}  "
-            f"{f.byte_count:>{byt_w},}  {f.error_count:>{err_w}}  "
-            f"{f.warning_count:>{wrn_w}}  {f.status}"
+            f"{f.path:<{path_w}}  {f.kind:<{kind_w}}  {f.line_count:>{lin_w},}  "
+            f"{f.estimated_tokens:>{tok_w},}  {f.byte_count:>{byt_w},}  "
+            f"{f.error_count:>{err_w}}  {f.warning_count:>{wrn_w}}  {f.status}"
         )
 
     lines.append(sep)
     lines.append(
-        f"{'TOTAL':<{path_w}}  {report.total_lines:>{lin_w},}  {report.total_tokens:>{tok_w},}  "
-        f"{report.total_bytes:>{byt_w},}  {report.error_count:>{err_w}}  "
-        f"{report.warning_count:>{wrn_w}}  {report.status_label}"
+        f"{'TOTAL':<{path_w}}  {'':<{kind_w}}  {report.total_lines:>{lin_w},}  "
+        f"{report.total_tokens:>{tok_w},}  {report.total_bytes:>{byt_w},}  "
+        f"{report.error_count:>{err_w}}  {report.warning_count:>{wrn_w}}  {report.status_label}"
     )
 
     if report.findings:
@@ -115,6 +116,14 @@ def render_json(report: LintReport) -> str:
             "max_lines": report.options.max_lines,
             "disabled_rules": sorted(report.options.disabled_rules),
             "discover_global": report.options.discover_global,
+            "skill_discovery": report.options.skill_discovery,
+        },
+        "discovery": {
+            "skill_files": report.discovery.skill_files,
+            "plugin_roots": report.discovery.plugin_roots,
+            "skipped_links": report.discovery.skipped_links,
+            "skipped_network_links": report.discovery.skipped_network_links,
+            "truncated": report.discovery.truncated,
         },
         "summary": {
             "files_checked": len(report.files),
@@ -128,6 +137,7 @@ def render_json(report: LintReport) -> str:
         "files": [
             {
                 "path": f.path,
+                "kind": f.kind,
                 "lines": f.line_count,
                 "estimated_tokens": f.estimated_tokens,
                 "bytes": f.byte_count,
@@ -178,6 +188,8 @@ def render_sarif(report: LintReport) -> str:
         props: dict[str, Any] = {"remediation": f.remediation}
         if f.evidence:
             props["evidence"] = f.evidence
+            if f.rule_id == "RMD011" and ":" in f.evidence:
+                props["category"] = f.evidence.split(":", 1)[0]
 
         results.append(
             {
@@ -217,7 +229,7 @@ def render_sarif(report: LintReport) -> str:
 
 
 def render_rules_table(rules: tuple[RuleSpec, ...] = RULES) -> str:
-    """Render all built-in RMD001-RMD010 diagnostic rules as a readable table."""
+    """Render all built-in RMD001-RMD011 diagnostic rules as a readable table."""
     id_w = max(len("RULE"), *(len(r.rule_id) for r in rules))
     sev_w = max(len("SEVERITY"), *(len(r.default_severity.value.upper()) for r in rules))
     cat_w = max(len("CATEGORY"), *(len(r.category) for r in rules))
@@ -234,7 +246,7 @@ def render_rules_table(rules: tuple[RuleSpec, ...] = RULES) -> str:
 
 
 def render_rules_json(rules: tuple[RuleSpec, ...] = RULES) -> str:
-    """Render all built-in RMD001-RMD010 diagnostic rules as JSON."""
+    """Render all built-in RMD001-RMD011 diagnostic rules as JSON."""
     payload = {
         "schema_version": "1.0",
         "tool": "rulesmd-lint",

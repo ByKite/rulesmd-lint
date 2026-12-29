@@ -29,7 +29,7 @@ class OperationalError(Exception):
 
 @dataclass(frozen=True)
 class RuleSpec:
-    """Metadata describing a built-in diagnostic rule (RMD001-RMD010)."""
+    """Metadata describing a built-in diagnostic rule (RMD001-RMD011)."""
 
     rule_id: str
     title: str
@@ -50,11 +50,23 @@ class LintOptions:
     disabled_rules: frozenset[str] = field(default_factory=frozenset)
     global_files: tuple[Path, ...] = ()
     discover_global: bool = False
+    skill_discovery: bool = True
+
+
+@dataclass(frozen=True)
+class DiscoveryStats:
+    """Summary counters from lstat-first repository discovery."""
+
+    skill_files: int = 0
+    plugin_roots: int = 0
+    skipped_links: int = 0
+    skipped_network_links: int = 0
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
 class LoadedRuleFile:
-    """A discovered agent rule file loaded safely in read-only mode."""
+    """A discovered agent rule or skill file loaded safely in read-only mode."""
 
     display_path: str
     resolved_path: Path
@@ -68,6 +80,7 @@ class LoadedRuleFile:
     is_empty: bool
     encoding_issue: str = ""  # "", "utf-16" or "nul-bytes"
     is_global: bool = False
+    kind: str = "rule"
 
 
 @dataclass(frozen=True)
@@ -85,6 +98,7 @@ class FileSummary:
     warning_count: int
     status: str
     is_global: bool = False
+    kind: str = "rule"
 
 
 @dataclass(frozen=True)
@@ -111,6 +125,7 @@ class LintReport:
     files: tuple[FileSummary, ...]
     findings: tuple[Finding, ...]
     exit_code: ExitCode
+    discovery: DiscoveryStats = field(default_factory=DiscoveryStats)
 
     @property
     def total_tokens(self) -> int:

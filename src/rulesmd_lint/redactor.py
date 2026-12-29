@@ -48,6 +48,7 @@ BENIGN_KEY_NAMES: frozenset[str] = frozenset(
         "key_count",
         "hotkey",
         "shortcut_key",
+        "browser-credential-harvest",
     }
 )
 
