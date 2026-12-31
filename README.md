@@ -4,8 +4,15 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/Peyman-Neliman/rulesmd-lint/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](https://github.com/Peyman-Neliman/rulesmd-lint/blob/main/pyproject.toml)
+[![PyPI](https://img.shields.io/pypi/v/rulesmd-lint.svg)](https://pypi.org/project/rulesmd-lint/)
 
-**Read-only linter for repository coding-agent rule files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `copilot-instructions.md`) checking token budgets, broken local links, and directive conflicts.**
+**Find conflicting instructions, broken local links, oversized budgets, hidden Unicode, and unsafe directives in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, Copilot rules, and Agent Skills.**
+
+Run from the root of your own repository with [uv](https://docs.astral.sh/uv/) (zero global install, strictly read-only & offline):
+
+```bash
+uvx rulesmd-lint check --root .
+```
 
 ![rulesmd-lint terminal demo](https://raw.githubusercontent.com/Peyman-Neliman/rulesmd-lint/main/examples/demo.gif)
 
@@ -31,7 +38,7 @@ Modern repositories routinely accumulate multiple coding-agent instruction files
 
 Requires Python `>=3.10` (stdlib only):
 
-```powershell
+```bash
 pip install rulesmd-lint
 
 # Or run directly without global install:
@@ -53,7 +60,7 @@ Read https://raw.githubusercontent.com/Peyman-Neliman/rulesmd-lint/main/llms.txt
 
 ## Quickstart
 
-```powershell
+```bash
 # Auto-discover and check coding-agent rule files in a repository root
 rulesmd-lint check --root examples/clean_repo
 
@@ -108,13 +115,43 @@ rulesmd-lint rules
 
 ---
 
+## Use in GitHub Actions
+
+Save the following as `.github/workflows/rulesmd-lint.yml` in any repository with coding-agent rule files. It requires read-only `contents: read` permission, prints findings in the job log, and fails on errors:
+
+```yaml
+name: rulesmd-lint
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-agent-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install rulesmd-lint
+        run: python -m pip install rulesmd-lint==0.4.0
+      - name: Check coding-agent rules
+        run: rulesmd-lint check --root .
+```
+
+Add `--strict` to also fail on warnings (including cross-file directive conflicts `RMD004`). To upload results to GitHub Code Scanning, run with `--format sarif --output rulesmd.sarif` and upload via `github/codeql-action/upload-sarif`.
+
+---
+
 ## Verified Live CLI Output
 
 All outputs below were captured verbatim from running `rulesmd-lint`.
 
 ### 1. Clean Repository (`PASS`, `exit 0`)
 
-```powershell
+```bash
 rulesmd-lint check --root examples/clean_repo
 ```
 
@@ -132,7 +169,7 @@ PASS: 1 file checked (152 est. tokens, 14 lines); 0 error(s), 0 warning(s).
 
 ### 2. Multi-File Broken Repository (`FAIL`, `exit 1`)
 
-```powershell
+```bash
 rulesmd-lint check --root examples/broken_repo
 ```
 
@@ -162,7 +199,7 @@ FAIL: 2 files checked (188 est. tokens, 26 lines) | 4 error(s), 3 warning(s).
 
 ### 3. Global-vs-Local Conflicts & Subagent Loop Patterns (`RMD008` / `RMD009`)
 
-```powershell
+```bash
 rulesmd-lint check --root examples --file loop_antipattern.md --global-file examples/global_claude_sample.md
 ```
 
@@ -192,7 +229,7 @@ PASS: 2 files checked (222 est. tokens, 28 lines); 0 error(s), 7 warning(s).
 
 ### 4. Hidden Unicode Prompt Injection & Stealth HTML Comments (`RMD010`, `FAIL`, `exit 1`)
 
-```powershell
+```bash
 rulesmd-lint check --root examples --file hidden_unicode_injection.md
 ```
 
@@ -217,7 +254,7 @@ FAIL: 1 file checked (125 est. tokens, 10 lines) | 3 error(s), 0 warning(s).
 
 ### 5. Agent Skill Supply-Chain & Browser Harvest (`RMD011`, `FAIL`, `exit 1`)
 
-```powershell
+```bash
 rulesmd-lint check --root examples/skill_supply_chain
 ```
 
@@ -247,7 +284,7 @@ FAIL: 4 files checked (271 est. tokens, 39 lines) | 1 error(s), 4 warning(s).
 
 ### 6. Built-In Diagnostic Rules (`rules`)
 
-```powershell
+```bash
 rulesmd-lint rules
 ```
 
@@ -303,6 +340,30 @@ RMD011  WARNING   supply-chain  Agent skill supply-chain, remote bootstrap, rout
 - **`v0.4.0`:** Agent Skill & plugin lstat-first network-safe discovery (`SKILL.md`, `skills/**/SKILL.md`, `.claude/skills/**/SKILL.md`, `.agents/skills/**/SKILL.md`, `.claude-plugin/plugin.json`, `llms.txt`), `RMD011` supply-chain/bootstrap/routing/browser-harvest rule, and linear-time `RMD007` rewrite with PowerShell `irm`/`iwr` -> `iex` parity.
 - **`v0.5.0`:** Optional `.rulesmd-lint.toml` project config for custom budgets, per-file rule overrides, and YAML frontmatter schema validation for `.cursor/rules/*.mdc`.
 - **`v1.0.0`:** Stabilized `schema_version: "1.0"` JSON contract and long-term SemVer guarantee.
+
+---
+
+## Comparison & Limitations
+
+- **Why `rulesmd-lint` vs general Markdown linters or heavier agent linters (such as `agnix`):** General Markdown linters check formatting, not cross-file agent instruction drift (`pnpm` in `AGENTS.md` vs `npm` in `CLAUDE.md`) or global-vs-local conflicts (`--discover-global`). `rulesmd-lint` is intentionally **100% offline, strictly read-only, Python standard-library only (`0` runtime deps)**, and never executes commands found in Markdown.
+- **Limitations & false positives:** `rulesmd-lint` uses deterministic static heuristics, not an LLM. Passing `rulesmd-lint` does not guarantee complete prompt-injection immunity, and documentation examples inside rule files can occasionally trigger safety warnings (`RMD007`/`RMD011`). You can disable individual rules with `--disable <RULE_ID>` and report false positives via GitHub Issues.
+
+---
+
+## Related Tools
+
+- [mcp-schema-budget](https://github.com/Peyman-Neliman/mcp-schema-budget) — Audit MCP `tools/list`, `resources/list`, and `SKILL.md` token bloat offline.
+- [agent-transcript-audit](https://github.com/Peyman-Neliman/agent-transcript-audit) — Audit Claude Code & Codex transcripts for silent re-read loops, retry storms, and cache thrashing.
+- [win-mcp-doctor](https://github.com/Peyman-Neliman/win-mcp-doctor) — Diagnose Windows & cross-client MCP configs and logs (`Antigravity`, `Claude Desktop`, `VS Code`, `Cursor`, `Claude Code`).
+- [vram-sizer](https://github.com/Peyman-Neliman/vram-sizer) — Estimate local LLM VRAM, GGUF headers, KV-cache growth, and multi-GPU splits offline.
+
+---
+
+## Feedback
+
+Found a false positive or have a feature idea? [Open an issue](https://github.com/Peyman-Neliman/rulesmd-lint/issues). For release updates, follow [@peyman_jafary on X](https://x.com/peyman_jafary).
+
+If `rulesmd-lint` is useful to you, a GitHub star helps other developers find it.
 
 ---
 
